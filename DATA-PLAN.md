@@ -29,3 +29,8 @@ Design patterns borrowed from similar open-source multi-agent projects
 - LangGraph (langchain-ai/langgraph): state machine, handoffs and
   human-in-the-loop approval -> task handoff with recorded chain, review
   gate before completion.
+
+Optimization round (2026-12-24): full-history search (searchMessages), task board
+stats by stage/assignee, and secretary progress summary (requestSummary) all
+derive from the artifact's own messages/tasks tables; no new external source.
+Members other than Muse 秘书pp remain role-played replies, not direct logins.

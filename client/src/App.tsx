@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   useInfiniteQuery,
   useMutation,
@@ -16,7 +17,7 @@ type Msg = State["messages"][number];
 type Conn = State["connections"][number];
 type ConnStatus = Conn["status"];
 type Filter = "all" | "tasks" | "open" | "done";
-type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff";
+type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff" | "board";
 type DispatchMode = State["dispatchMode"];
 type Priority = Msg["taskPriority"];
 type Presence = "online" | "pending" | "offline";
@@ -184,6 +185,8 @@ function responderLabel(text: string, mode: DispatchMode = "secretary") {
       m.id !== "gao" &&
       (lower.includes(`@${m.name.toLowerCase()}`) ||
         (m.id === "muse" && (lower.includes("@muse") || text.includes("@秘书"))) ||
+        (m.id === "antigravity" && text.includes("@反重力")) ||
+        (m.id === "deepseek" && text.includes("@深度求索")) ||
         (m.id === "trae" && lower.includes("@trae"))),
   );
   if (hit.length) return `${hit.map((m) => m.name).join("、")} 正在回复…`;
@@ -204,7 +207,7 @@ export function App() {
     refetchInterval: () => (document.hidden ? false : 30_000),
   });
 
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => { try { return localStorage.getItem("ai-team-draft") ?? ""; } catch { return ""; } });
   const [error, setError] = useState("");
   const [failedText, setFailedText] = useState<string | null>(null);
   const [pending, setPending] = useState<Pending[]>([]);
@@ -222,6 +225,8 @@ export function App() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [showJump, setShowJump] = useState(false);
+  const [newCount, setNewCount] = useState(0);
+  const [copiedExport, setCopiedExport] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -243,7 +248,7 @@ export function App() {
   const goal = latest?.goal ?? "";
   const dispatchMode: DispatchMode = latest?.dispatchMode ?? "secretary";
   const connections = latest?.connections ?? [];
-  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0 };
+  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [] };
   const connOf = useCallback(
     (id: string) => connections.find((c) => c.memberId === id),
     [connections],
@@ -418,8 +423,15 @@ export function App() {
     onError,
   });
 
+  const summary = useMutation({
+    mutationFn: () => api.requestSummary({}),
+    onSuccess: (data) => { apply(data); setSheet(null); },
+    onError,
+  });
+
   const busy =
     send.isPending ||
+    summary.isPending ||
     dispatch.isPending ||
     taskAction.isPending ||
     setGoal.isPending ||
@@ -434,7 +446,9 @@ export function App() {
           ? "Muse 秘书pp 正在拆分目标…"
           : handoff.isPending
             ? "接收人正在接单…"
-            : "";
+            : summary.isPending
+              ? "Muse 秘书pp 正在汇总进度…"
+              : "";
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
@@ -442,6 +456,7 @@ export function App() {
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
     nearBottomRef.current = true;
     setShowJump(false);
+    setNewCount(0);
   }, []);
 
   // Land at the newest message on first load; afterwards only auto-scroll
@@ -460,7 +475,7 @@ export function App() {
       prevLastIdRef.current = lastId;
       if (isNewer) {
         if (nearBottomRef.current) requestAnimationFrame(() => scrollToBottom());
-        else setShowJump(true);
+        else { setShowJump(true); setNewCount((n) => n + 1); }
       }
     }
   }, [messages, scrollToBottom]);
@@ -474,7 +489,7 @@ export function App() {
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     nearBottomRef.current = distance < 160;
-    if (distance < 160) setShowJump(false);
+    if (distance < 160) { setShowJump(false); setNewCount(0); }
     else if (distance > 700) setShowJump(true);
   };
 
@@ -489,8 +504,34 @@ export function App() {
     });
   };
 
+  useEffect(() => {
+    try {
+      if (draft) localStorage.setItem("ai-team-draft", draft);
+      else localStorage.removeItem("ai-team-draft");
+    } catch { /* private mode */ }
+  }, [draft]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (sheet) setSheet(null);
+        else if (searchOpen) setSearchOpen(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA");
+      if (e.key === "/" && !typing && !sheet) {
+        e.preventDefault();
+        openSearch();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     const text = draft.trim();
     if (!text) {
       setError("先写点什么再发送");
@@ -535,6 +576,32 @@ export function App() {
     });
   }, [messages, query, filter]);
   const searchActive = searchOpen && (query.trim() !== "" || filter !== "all");
+  const serverSearch = useQuery({
+    queryKey: ["search", query.trim(), filter],
+    queryFn: () => api.searchMessages({ query: query.trim(), filter }),
+    enabled: searchOpen && query.trim().length >= 1,
+    staleTime: 10_000,
+  });
+  const jumpToMessage = async (id: number) => {
+    setQuery("");
+    setFilter("all");
+    setSearchOpen(false);
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      const el = document.getElementById(`msg-${id}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.animate(
+          [{ outline: "2px solid var(--accent)", outlineOffset: "4px" }, { outline: "2px solid transparent", outlineOffset: "4px" }],
+          { duration: 1600 },
+        );
+        return;
+      }
+      if (!state.hasNextPage) break;
+      await state.fetchNextPage();
+    }
+    setError("这条在更早的记录里，没定位到，试试加载更早的消息");
+  };
 
   const nextLogin = MEMBERS.find(
     (m) => LOGIN_INFO[m.id] && (connOf(m.id)?.status ?? "not_started") === "not_started",
@@ -559,6 +626,33 @@ export function App() {
         : assigneeConn?.status === "no_account"
           ? "你标记了无此账号，这张卡会先由秘书记录，换个成员或先去登录接入。"
           : "还没标记官方登录，这张卡会先由秘书记录并转派；去「登录接入」登好后更容易真接上。";
+
+  const mentionMatch = draft.match(/@([^@\s]*)$/);
+  const mentionOptions = mentionMatch
+    ? MEMBERS.filter(
+        (m) =>
+          m.id !== "gao" &&
+          (m.name.toLowerCase().includes((mentionMatch[1] ?? "").toLowerCase()) ||
+            (mentionMatch[1] ?? "") === ""),
+      )
+    : [];
+  const pickMention = (name: string) => {
+    setDraft((d) => d.replace(/@[^@\s]*$/, `@${name} `));
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+  const exportChat = async () => {
+    const lines = messages.map((msg) => {
+      const who = memberOf(msg.senderId)?.name ?? "系统";
+      const when = `${dayLabel(msg.createdAt)} ${fmtTime(msg.createdAt)}`;
+      if (msg.kind === "task")
+        return `[${when}] 任务卡【${msg.taskTitle}】派给 ${msg.taskAssignee}（${msg.taskStage ?? ""}，${msg.taskPriority}优先级）${msg.text ? `\n${msg.text}` : ""}${msg.taskExpectedOutput ? `\n预期产出：${msg.taskExpectedOutput}` : ""}`;
+      return `[${when}] ${who}：${msg.text}`;
+    });
+    if (await copyText(`AI TEAM 团队群聊记录\n当前目标：${goal || "还没定"}\n\n${lines.join("\n")}`)) {
+      setCopiedExport(true);
+      window.setTimeout(() => setCopiedExport(false), 1800);
+    }
+  };
 
   return (
     <div className="mx-auto flex h-dvh w-full max-w-2xl flex-col bg-[var(--bg)] text-[var(--text)]">
@@ -619,8 +713,8 @@ export function App() {
           </button>
           <button
             type="button"
-            aria-label="查看进行中的任务卡"
-            onClick={() => openSearch("open")}
+            aria-label="打开任务看板"
+            onClick={() => setSheet("board")}
             className="shrink-0 rounded-full bg-[var(--surface)] px-3.5 py-2 text-[13.5px] font-medium shadow-sm ring-1 ring-[var(--border)]"
           >
             任务 {stats.openTasks} 进行
@@ -644,6 +738,7 @@ export function App() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜消息、任务标题、成员名…"
+                {...FIELDS.searchMessages.query}
                 className="h-11 min-w-0 flex-1 rounded-full bg-[var(--surface)] px-4 text-[15px] shadow-sm ring-1 ring-[var(--border)] outline-none placeholder:text-[var(--faint)]"
               />
               {(query || filter !== "all") && (
@@ -694,13 +789,53 @@ export function App() {
                 </span>
               )}
             </div>
+            {query.trim() && (
+              <div className="mt-3 max-h-56 overflow-y-auto rounded-2xl bg-[var(--surface)] ring-1 ring-[var(--border)]">
+                {serverSearch.isPending && (
+                  <p className="px-4 py-3 text-sm text-[var(--faint)]">在全部记录里搜索中…</p>
+                )}
+                {serverSearch.error && (
+                  <p className="px-4 py-3 text-sm text-[var(--danger)]">全库搜索失败，下面的已加载结果仍可用。</p>
+                )}
+                {serverSearch.data && serverSearch.data.results.length === 0 && (
+                  <p className="px-4 py-3 text-sm text-[var(--faint)]">全部记录里也没找到「{query.trim()}」。</p>
+                )}
+                {serverSearch.data && serverSearch.data.results.length > 0 && (
+                  <>
+                    <p className="px-4 pt-3 text-[12.5px] font-semibold text-[var(--faint)]">
+                      全部记录找到 {serverSearch.data.total} 条，点一条定位到群里
+                    </p>
+                    <ul className="divide-y divide-[var(--border)]">
+                      {serverSearch.data.results.map((r) => (
+                        <li key={r.id}>
+                          <button
+                            type="button"
+                            aria-label={`定位到消息：${(r.taskTitle ?? r.text).slice(0, 30)}`}
+                            onClick={() => jumpToMessage(r.id)}
+                            className="w-full px-4 py-2.5 text-left"
+                          >
+                            <span className="block text-[12.5px] text-[var(--faint)]">
+                              {memberOf(r.senderId)?.name ?? "系统"} · {dayLabel(r.createdAt)} {fmtTime(r.createdAt)}
+                              {r.kind === "task" ? ` · 任务卡 ${r.taskStage ?? ""}` : ""}
+                            </span>
+                            <span className="mt-0.5 line-clamp-2 text-[14.5px] leading-snug">
+                              {r.kind === "task" ? `【${r.taskTitle}】${r.text}` : r.text}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
       </header>
 
       {/* Messages */}
       <div className="relative min-h-0 flex-1">
-        <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto px-4 py-4">
+        <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="群聊消息" className="h-full overflow-y-auto px-4 py-4">
           {state.isPending && (
             <p className="py-10 text-center text-sm text-[var(--faint)]">正在进群…</p>
           )}
@@ -793,7 +928,7 @@ export function App() {
                 (msg.kind === "agent" || msg.kind === "user") &&
                 new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime() < 5 * 60_000;
               return (
-                <div key={msg.id} className="flex flex-col gap-4">
+                <div key={msg.id} id={`msg-${msg.id}`} className="flex scroll-mt-4 flex-col gap-4 rounded-3xl">
                   {showDay && (
                     <p className="text-center text-[12.5px] font-medium text-[var(--faint)]">
                       {dayLabel(msg.createdAt)}
@@ -820,11 +955,11 @@ export function App() {
               pending.map((item) => <PendingRow key={item.key} item={item} />)}
 
             {busy && typingLabel && (
-              <div className="flex items-center gap-2.5 pl-1 text-[14px] text-[var(--faint)]">
+              <div aria-live="polite" className="flex items-center gap-2.5 pl-1 text-[14px] text-[var(--faint)]">
                 <span className="flex gap-1" aria-hidden>
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--faint)]" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--faint)] [animation-delay:120ms]" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--faint)] [animation-delay:240ms]" />
+                  <span className="h-1.5 w-1.5 motion-safe:animate-bounce rounded-full bg-[var(--faint)]" />
+                  <span className="h-1.5 w-1.5 motion-safe:animate-bounce rounded-full bg-[var(--faint)] [animation-delay:120ms]" />
+                  <span className="h-1.5 w-1.5 motion-safe:animate-bounce rounded-full bg-[var(--faint)] [animation-delay:240ms]" />
                 </span>
                 {typingLabel}
               </div>
@@ -839,7 +974,7 @@ export function App() {
             onClick={() => scrollToBottom()}
             className="absolute right-4 bottom-4 rounded-full bg-[var(--text)] px-4 py-2.5 text-sm font-semibold text-[var(--bg)] shadow-lg"
           >
-            ↓ 最新消息
+            ↓ {newCount > 0 ? `${newCount} 条新消息` : "最新消息"}
           </button>
         )}
       </div>
@@ -904,6 +1039,30 @@ export function App() {
                 重试发送
               </button>
             )}
+          </div>
+        )}
+        {mentionOptions.length > 0 && (
+          <div aria-label="选择要 @ 的成员" className="mb-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-label="点名全员"
+              onClick={() => pickMention("全员")}
+              className="rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-sm font-semibold text-[var(--on-accent)]"
+            >
+              @全员
+            </button>
+            {mentionOptions.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                aria-label={`点名 ${m.name}`}
+                onClick={() => pickMention(m.name)}
+                className="flex items-center gap-1.5 rounded-full bg-[var(--surface)] px-3 py-1.5 text-sm font-medium shadow-sm ring-1 ring-[var(--border)]"
+              >
+                <Avatar id={m.id} size={20} presence={presenceOf(m.id)} showDot={false} />
+                @{m.name}
+              </button>
+            ))}
           </div>
         )}
         <form onSubmit={submit} className="flex items-center gap-2 pb-2">
@@ -1289,6 +1448,15 @@ export function App() {
                         <dt className="text-[13px] font-semibold text-[var(--faint)]">擅长领域</dt>
                         <dd className="mt-0.5">{m.skills}</dd>
                       </div>
+                      {m.id !== "gao" && (() => {
+                        const row = stats.byAssignee.find((r) => r.name === m.name);
+                        return row ? (
+                          <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                            <dt className="text-[13px] font-semibold text-[var(--faint)]">任务情况</dt>
+                            <dd className="mt-0.5">进行中 {row.open} 张 · 已完成 {row.done} 张</dd>
+                          </div>
+                        ) : null;
+                      })()}
                       {conn?.accountLabel && (
                         <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
                           <dt className="text-[13px] font-semibold text-[var(--faint)]">账号备注</dt>
@@ -1381,6 +1549,72 @@ export function App() {
                 );
               })()}
 
+            {sheet === "board" && (
+              <>
+                <h2 className="pr-10 text-lg font-bold">任务看板</h2>
+                <p className="mt-1 text-sm text-[var(--dim)]">
+                  共 {stats.tasks} 张任务卡 · 进行中 {stats.openTasks} · 已完成 {stats.doneTasks}
+                  {goal ? ` · 当前目标：${goal}` : " · 还没定当前目标"}
+                </p>
+                <div className="mt-4 grid grid-cols-4 gap-2">
+                  {stats.byStage.map((row) => (
+                    <button
+                      key={row.stage}
+                      type="button"
+                      aria-label={`查看${row.stage}的任务卡`}
+                      onClick={() => {
+                        setSheet(null);
+                        openSearch(row.stage === "已完成" ? "done" : "open");
+                        setQuery(row.stage);
+                      }}
+                      className={`rounded-2xl px-2 py-3 text-center ring-1 ring-[var(--border)] ${
+                        row.stage === "已完成" ? "bg-[var(--success-soft)]" : row.stage === "审查中" ? "bg-[var(--warn-soft)]" : "bg-[var(--surface-2)]"
+                      }`}
+                    >
+                      <span className="block text-xl font-bold">{row.count}</span>
+                      <span className="mt-0.5 block text-[12.5px] text-[var(--dim)]">{row.stage}</span>
+                    </button>
+                  ))}
+                </div>
+                <h3 className="mt-5 font-semibold">成员手头任务</h3>
+                <ul className="mt-2 flex flex-col gap-2.5">
+                  {stats.byAssignee.map((row) => {
+                    const member = MEMBERS.find((m) => m.name === row.name);
+                    const max = Math.max(1, ...stats.byAssignee.map((r) => r.open));
+                    return (
+                      <li key={row.name} className="flex items-center gap-3">
+                        {member && <Avatar id={member.id} size={30} presence={presenceOf(member.id)} />}
+                        <span className="w-24 shrink-0 truncate text-sm font-medium">{row.name}</span>
+                        <span className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-3)]" aria-hidden>
+                          <span className="block h-full rounded-full bg-[var(--accent)]" style={{ width: `${(row.open / max) * 100}%` }} />
+                        </span>
+                        <span className="shrink-0 text-[13px] text-[var(--faint)]">
+                          进行 {row.open} · 完成 {row.done}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <div className="mt-5 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={summary.isPending}
+                    onClick={() => summary.mutate()}
+                    className="h-12 flex-1 rounded-full bg-[var(--accent)] font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                  >
+                    {summary.isPending ? "秘书汇总中…" : "让秘书汇总进度"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSheet("task")}
+                    className="h-12 flex-1 rounded-full bg-[var(--surface-3)] font-semibold"
+                  >
+                    发任务卡
+                  </button>
+                </div>
+              </>
+            )}
+
             {sheet === "menu" && !confirmClear && (
               <>
                 <h2 className="pr-10 text-lg font-bold">群聊操作</h2>
@@ -1400,6 +1634,20 @@ export function App() {
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("login")}>
                     登录接入（已标记 {loggedCount}/5）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("board")}>
+                    任务看板（进行中 {stats.openTasks} · 已完成 {stats.doneTasks}）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={summary.isPending}
+                    className="py-3.5 text-left text-[16px] disabled:opacity-50"
+                    onClick={() => summary.mutate()}
+                  >
+                    {summary.isPending ? "秘书汇总中…" : "让秘书汇总进度"}
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={exportChat}>
+                    {copiedExport ? "已复制群聊记录" : "复制群聊记录"}
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("members")}>
                     查看群成员
@@ -1778,7 +2026,7 @@ const MessageRow = memo(function MessageRow({
               >
                 汇报进度
               </button>
-              {msg.taskStage !== "审查中" && (
+              {msg.taskStage !== "审查中" && msg.taskStage !== "待执行" && (
                 <button
                   type="button"
                   disabled={busy}

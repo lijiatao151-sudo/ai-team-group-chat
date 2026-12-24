@@ -99,6 +99,10 @@ const stateResponse = z.object({
     tasks: z.number(),
     openTasks: z.number(),
     doneTasks: z.number(),
+    byStage: z.array(z.object({ stage: z.string(), count: z.number() })),
+    byAssignee: z.array(
+      z.object({ name: z.string(), open: z.number(), done: z.number() }),
+    ),
   }),
 });
 
@@ -213,6 +217,24 @@ async function loadState(
     })
     .from(schema.messages);
 
+  const stageRows = await db
+    .select({
+      stage: schema.messages.taskStage,
+      count: sql<number>`count(*)`,
+    })
+    .from(schema.messages)
+    .where(sql`${schema.messages.kind} = 'task'`)
+    .groupBy(schema.messages.taskStage);
+  const assigneeRows = await db
+    .select({
+      name: schema.messages.taskAssignee,
+      open: sql<number>`coalesce(sum(case when ${schema.messages.taskStatus} = '进行中' then 1 else 0 end), 0)`,
+      done: sql<number>`coalesce(sum(case when ${schema.messages.taskStatus} = '已完成' then 1 else 0 end), 0)`,
+    })
+    .from(schema.messages)
+    .where(sql`${schema.messages.kind} = 'task'`)
+    .groupBy(schema.messages.taskAssignee);
+
   return {
     messages: rows.map(toMsg),
     goal: s?.goal ?? "",
@@ -224,6 +246,14 @@ async function loadState(
       tasks: statsRow?.tasks ?? 0,
       openTasks: statsRow?.openTasks ?? 0,
       doneTasks: statsRow?.doneTasks ?? 0,
+      byStage: TASK_STAGES.map((stage) => ({
+        stage,
+        count: stageRows.find((r) => r.stage === stage)?.count ?? 0,
+      })),
+      byAssignee: AGENTS.map((a) => {
+        const r = assigneeRows.find((x) => x.name === a.name);
+        return { name: a.name, open: r?.open ?? 0, done: r?.done ?? 0 };
+      }),
     },
   };
 }
@@ -392,7 +422,25 @@ export const Actions = {
         )
         .join("\n");
 
-      await insertReplies(ctx, await agentReplies(ctx, responders, context, { discussion }));
+      const openTasks = await db
+        .select()
+        .from(schema.messages)
+        .where(sql`${schema.messages.kind} = 'task' and ${schema.messages.taskStatus} = '进行中'`)
+        .orderBy(desc(schema.messages.id))
+        .limit(10);
+      const taskContext = openTasks.length
+        ? `\n\n当前进行中的任务卡（最新 ${openTasks.length} 张）：\n${openTasks
+            .reverse()
+            .map(
+              (t) =>
+                `- 【${t.taskTitle}】派给 ${t.taskAssignee}，阶段 ${t.taskStage ?? "执行中"}，${t.taskPriority}优先级${t.taskExpectedOutput ? `，预期产出：${t.taskExpectedOutput}` : ""}`,
+            )
+            .join("\n")}`
+        : "";
+      await insertReplies(
+        ctx,
+        await agentReplies(ctx, responders, context + taskContext, { discussion }),
+      );
       ctx.invalidateQueries();
       return loadState(ctx);
     },
@@ -441,8 +489,8 @@ export const Actions = {
     async handler(ctx, args) {
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
-      const assignee = AGENTS.find((a) => a.id === args.assigneeId) ?? AGENTS[0];
-      if (!assignee) throw new Error("没有可派的成员");
+      const assignee = AGENTS.find((a) => a.id === args.assigneeId);
+      if (!assignee) throw new Error("派活对象不存在，重新选一位成员");
       await db.insert(schema.messages).values({
         senderId: "gao",
         kind: "task",
@@ -491,6 +539,8 @@ export const Actions = {
         await insertReplies(ctx, replies);
       } else if (args.action === "review") {
         if (stage === "已完成") throw new Error("这张卡已经完成了，不用再送审");
+        if (stage === "待执行") throw new Error("这张卡还没开始执行，先点「开始执行」再送审");
+        if (stage === "审查中") throw new Error("这张卡已经在审查中了");
         await db
           .update(schema.messages)
           .set({ taskStage: "审查中", taskStatus: "进行中" })
@@ -567,13 +617,9 @@ export const Actions = {
       if (!target) throw new Error("交接对象不存在");
       if (target.name === task.taskAssignee) throw new Error("这张卡已经在他手里了");
       const from = task.taskAssignee ?? "未指派";
-      const stage: TaskStage = task.taskStage ?? "执行中";
       await db
         .update(schema.messages)
-        .set({
-          taskAssignee: target.name,
-          taskStage: stage === "待执行" ? "执行中" : stage,
-        })
+        .set({ taskAssignee: target.name })
         .where(eq(schema.messages.id, args.messageId));
       await db.insert(schema.messages).values({
         senderId: "system",
@@ -687,7 +733,11 @@ export const Actions = {
       await ensureSeed(ctx);
       const member = LOGIN_MEMBERS.find((m) => m.id === args.memberId);
       if (!member) throw new Error("这位成员不需要登录接入");
-      if (/^sk-[A-Za-z0-9]/.test(args.accountLabel) || (args.accountLabel.length > 40 && !args.accountLabel.includes(" "))) {
+      if (
+        /^(sk-|ghp_|github_pat_|xox[bap]-|AKIA)/.test(args.accountLabel) ||
+        /(api[_ -]?key|password|passwd|密码|验证码)[:：=]/i.test(args.accountLabel) ||
+        (args.accountLabel.length > 40 && !args.accountLabel.includes(" "))
+      ) {
         throw new Error("不要在这里填 API Key 或密码，只填账号备注，比如邮箱或手机号尾号");
       }
       const db = ctx.db<typeof schema>();
@@ -714,6 +764,113 @@ export const Actions = {
           text: `${member.name} 已标记为已在官方端登录，待 Muse 秘书pp 确认真接入后，派活才会真正转到它那边。`,
         });
       }
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  searchMessages: defineAction({
+    description: "在全部群聊记录里搜索消息和任务卡（不限于已加载的分页），返回最新 50 条匹配。",
+    request: z.object({
+      query: z.string().trim().min(1).max(100),
+      filter: z.enum(["all", "tasks", "open", "done"]).default("all"),
+    }),
+    response: z.object({ results: z.array(messageSchema), total: z.number() }),
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const like = `%${args.query.replace(/[%_\\]/g, "\\$&")}%`;
+      const filterSql =
+        args.filter === "tasks"
+          ? sql` and ${schema.messages.kind} = 'task'`
+          : args.filter === "open"
+            ? sql` and ${schema.messages.kind} = 'task' and ${schema.messages.taskStatus} = '进行中'`
+            : args.filter === "done"
+              ? sql` and ${schema.messages.kind} = 'task' and ${schema.messages.taskStatus} = '已完成'`
+              : sql``;
+      const where = sql`(${schema.messages.text} like ${like} escape '\\' or coalesce(${schema.messages.taskTitle}, '') like ${like} escape '\\' or coalesce(${schema.messages.taskAssignee}, '') like ${like} escape '\\' or coalesce(${schema.messages.taskExpectedOutput}, '') like ${like} escape '\\' or coalesce(${schema.messages.taskStage}, '') like ${like} escape '\\' or ${schema.messages.taskPriority} like ${like} escape '\\')${filterSql}`;
+      const rows = await db
+        .select()
+        .from(schema.messages)
+        .where(where)
+        .orderBy(desc(schema.messages.id))
+        .limit(50);
+      const [countRow] = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.messages)
+        .where(where);
+      // Member-name search: sender ids are stored, names are not.
+      const nameHits = MEMBERS.filter((m) =>
+        m.name.toLowerCase().includes(args.query.toLowerCase()),
+      );
+      let extra: Row[] = [];
+      if (nameHits.length && args.filter === "all") {
+        extra = await db
+          .select()
+          .from(schema.messages)
+          .where(sql`${schema.messages.senderId} in (${sql.join(nameHits.map((m) => sql`${m.id}`), sql`, `)})`)
+          .orderBy(desc(schema.messages.id))
+          .limit(50);
+      }
+      const byId = new Map<number, Row>();
+      for (const r of [...rows, ...extra]) byId.set(r.id, r);
+      const merged = [...byId.values()].sort((a, b) => b.id - a.id).slice(0, 50);
+      return {
+        results: merged.map(toMsg),
+        total: Math.max(countRow?.total ?? 0, merged.length),
+      };
+    },
+  }),
+
+  requestSummary: defineAction({
+    description: "让 Muse 秘书pp 在群里汇总当前目标、任务进度和最近动态，给出下一步建议。",
+    request: z.object({}),
+    response: stateResponse,
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      const tasks = await db
+        .select()
+        .from(schema.messages)
+        .where(sql`${schema.messages.kind} = 'task'`)
+        .orderBy(desc(schema.messages.id))
+        .limit(30);
+      const open = tasks.filter((t) => t.taskStatus !== "已完成");
+      const done = tasks.filter((t) => t.taskStatus === "已完成");
+      const recent = await db
+        .select()
+        .from(schema.messages)
+        .orderBy(desc(schema.messages.id))
+        .limit(15);
+      const nameOf = (id: string) => MEMBERS.find((m) => m.id === id)?.name ?? "系统";
+      const facts = [
+        `当前目标：${setting?.goal || "还没定"}`,
+        `任务卡共 ${tasks.length} 张（最近 30 张内）：进行中 ${open.length}，已完成 ${done.length}`,
+        ...open.map(
+          (t) => `- 进行中【${t.taskTitle}】${t.taskAssignee}，阶段 ${t.taskStage ?? "执行中"}，${t.taskPriority}优先级`,
+        ),
+        "最近动态：",
+        ...recent
+          .reverse()
+          .map((r) => `- ${nameOf(r.senderId)}：${r.kind === "task" ? `任务卡【${r.taskTitle}】` : r.text.slice(0, 80)}`),
+      ].join("\n");
+      let text = "";
+      try {
+        const result = await ctx.inference.complete(
+          `你是「AI TEAM 团队群聊」的 Muse 秘书pp，群主 Gao 让你在群里汇总进度。只能根据下面事实写，不要编造已经真实执行完的外部操作；成员除秘书外是页面里按分工回复、未直连外部账号，不要冒充真接入。\n\n${facts}\n\n用中文写一段群聊汇报：先说目标和任务完成情况，再点名卡在哪个阶段/谁手里，最后给 1-3 条下一步建议（比如哪张卡该送审、该交接、该先定目标）。简洁自然，像真人秘书汇报，200 字以内。`,
+          { schema: z.object({ text: z.string() }), timeout_secs: 45 },
+        );
+        text = result.text.trim();
+      } catch {
+        text = "";
+      }
+      if (!text) {
+        text = open.length
+          ? `汇报一下：当前目标「${setting?.goal || "还没定"}」，最近任务卡进行中 ${open.length} 张、已完成 ${done.length} 张。手头最要紧的是【${open[0]?.taskTitle}】（${open[0]?.taskAssignee}，${open[0]?.taskStage ?? "执行中"}）。建议先推进这张，卡住就交接或送审，我来跟进。`
+          : `汇报一下：当前目标「${setting?.goal || "还没定"}」，现在没有进行中的任务卡${done.length ? `，已完成 ${done.length} 张` : ""}。${setting?.goal ? "可以按目标再派下一批卡。" : "建议先定个当前目标，我来拆成 SOP 任务卡。 "}`;
+      }
+      await db.insert(schema.messages).values({ senderId: "muse", kind: "agent", text });
       ctx.invalidateQueries();
       return loadState(ctx);
     },
