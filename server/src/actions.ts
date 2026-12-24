@@ -58,6 +58,42 @@ export const MODE_LABEL: Record<DispatchMode, string> = {
 export const TASK_STAGES = ["待执行", "执行中", "审查中", "已完成"] as const;
 export type TaskStage = (typeof TASK_STAGES)[number];
 
+// One-click task templates (vs hand-building a canvas in AutoGen/LangGraph
+// Studio): pick a template + topic, cards are split and dispatched at once.
+export const TEMPLATES = [
+  { id: "website", name: "做网站", desc: "方案→界面→实现→审查", cards: [
+    { step: "方案", assigneeId: "claude", detail: "定页面结构、内容和验收标准", expectedOutput: "一页方案：页面清单 + 验收标准", priority: "高" },
+    { step: "界面", assigneeId: "antigravity", detail: "定视觉风格、布局和手机端体验", expectedOutput: "界面说明：布局/配色/关键交互", priority: "高" },
+    { step: "实现", assigneeId: "codex", detail: "按方案和界面落地，先跑通最小版本", expectedOutput: "能打开的版本 + 自测结果", priority: "高" },
+    { step: "审查", assigneeId: "deepseek", detail: "查逻辑、手机溢出、死按钮和边界情况", expectedOutput: "审查结论：问题清单 + 可否交付", priority: "中" },
+  ]},
+  { id: "code", name: "写代码", desc: "设计→实现→审查→补齐", cards: [
+    { step: "设计", assigneeId: "claude", detail: "理清模块、接口和数据流", expectedOutput: "设计说明：模块 + 接口", priority: "高" },
+    { step: "实现", assigneeId: "codex", detail: "写核心代码并跑通测试", expectedOutput: "能跑的代码 + 测试结果", priority: "高" },
+    { step: "审查", assigneeId: "deepseek", detail: "挑 bug、风险和边界情况", expectedOutput: "审查结论：问题清单", priority: "中" },
+    { step: "补齐", assigneeId: "trae", detail: "补前后端联调和细节", expectedOutput: "联调通过的完整版本", priority: "中" },
+  ]},
+  { id: "research", name: "查资料", desc: "问题→搜集→核对→成文", cards: [
+    { step: "定问题", assigneeId: "claude", detail: "把要查的拆成明确问题清单", expectedOutput: "问题清单 + 判断标准", priority: "高" },
+    { step: "搜集", assigneeId: "trae", detail: "搜集来源，保留出处链接", expectedOutput: "资料清单（带出处）", priority: "高" },
+    { step: "核对", assigneeId: "deepseek", detail: "核对说法是否可靠、互相矛盾处标出", expectedOutput: "核对结论：可信/存疑清单", priority: "中" },
+    { step: "成文", assigneeId: "claude", detail: "整理成能直接用的结论", expectedOutput: "一页结论 + 依据", priority: "中" },
+  ]},
+  { id: "modeling", name: "做建模", desc: "对照→建模→体验验收→审查", cards: [
+    { step: "对照", assigneeId: "claude", detail: "对照参考图/平面图列还原清单", expectedOutput: "逐项对照清单", priority: "高" },
+    { step: "建模", assigneeId: "codex", detail: "按清单建模，先结构后细节", expectedOutput: "可查看的模型版本", priority: "高" },
+    { step: "体验验收", assigneeId: "antigravity", detail: "看还原度、视角和观感，逐项打分", expectedOutput: "验收清单：通过/待改 + 分数", priority: "中" },
+    { step: "审查", assigneeId: "deepseek", detail: "查性能、穿模和明显错误", expectedOutput: "审查结论：问题清单", priority: "中" },
+  ]},
+  { id: "doc", name: "写文档", desc: "提纲→初稿→审查→润色", cards: [
+    { step: "提纲", assigneeId: "claude", detail: "定结构和每节要写什么", expectedOutput: "提纲", priority: "高" },
+    { step: "初稿", assigneeId: "trae", detail: "按提纲写出完整初稿", expectedOutput: "完整初稿", priority: "高" },
+    { step: "审查", assigneeId: "deepseek", detail: "查逻辑、事实和遗漏", expectedOutput: "修改意见清单", priority: "中" },
+    { step: "润色", assigneeId: "antigravity", detail: "排版和可读性收尾", expectedOutput: "可交付的终稿", priority: "低" },
+  ]},
+] as const;
+export type TraceKind = "dispatch" | "decision" | "handoff" | "review" | "complete" | "advance" | "goal" | "template" | "config" | "system" | "import" | "summary";
+
 const AGENTS = MEMBERS.filter((m) => m.id !== "gao");
 // Members the user signs in with their own accounts. Muse 秘书pp is Muse
 // itself, so it needs no separate login.
@@ -94,6 +130,16 @@ const stateResponse = z.object({
   // True when older messages exist before this page; the client pages back
   // with getState({ beforeId }) instead of loading the whole history.
   hasMoreBefore: z.boolean(),
+  maxRounds: z.number(),
+  discussionRounds: z.number(),
+  memberConfigs: z.array(z.object({
+    memberId: z.string(), role: z.string(), goal: z.string(), skills: z.string(),
+    style: z.string(), customized: z.boolean(),
+  })),
+  traces: z.array(z.object({
+    id: z.number(), kind: z.string(), memberId: z.string(), title: z.string(),
+    detail: z.string(), messageId: z.number().nullable(), createdAt: z.string(),
+  })),
   stats: z.object({
     messages: z.number(),
     tasks: z.number(),
@@ -103,6 +149,9 @@ const stateResponse = z.object({
     byAssignee: z.array(
       z.object({ name: z.string(), open: z.number(), done: z.number() }),
     ),
+    completionRate: z.number(),
+    avgTaskAgeHours: z.number(),
+    openAvgAgeHours: z.number(),
   }),
 });
 
@@ -121,6 +170,21 @@ const toMsg = (r: Row) => ({
   taskStage: r.taskStage ?? (r.kind === "task" ? (r.taskStatus === "已完成" ? "已完成" : "执行中") : null),
   createdAt: r.createdAt.toISOString(),
 });
+
+async function addTrace(ctx: Ctx, kind: TraceKind, memberId: string, title: string, detail = "", messageId: number | null = null) {
+  try {
+    await ctx.db<typeof schema>().insert(schema.traces).values({ kind, memberId, title: title.slice(0, 160), detail: detail.slice(0, 300), messageId });
+  } catch { /* trace must never break the main action */ }
+}
+
+type EffectiveMember = { id: string; name: string; role: string; goal: string; skills: string; style: string };
+async function effectiveMembers(ctx: Ctx): Promise<EffectiveMember[]> {
+  const rows = await ctx.db<typeof schema>().select().from(schema.memberConfigs);
+  return AGENTS.map((m) => {
+    const c = rows.find((r) => r.memberId === m.id);
+    return { id: m.id, name: m.name, role: c?.role ?? m.role, goal: c?.goal ?? m.goal, skills: c?.skills ?? m.skills, style: c?.style ?? "" };
+  });
+}
 
 async function ensureSeed(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
@@ -235,10 +299,25 @@ async function loadState(
     .where(sql`${schema.messages.kind} = 'task'`)
     .groupBy(schema.messages.taskAssignee);
 
+  const configRows = await db.select().from(schema.memberConfigs);
+  const traceRows = await db.select().from(schema.traces).orderBy(desc(schema.traces.id)).limit(120);
+  const taskDates = await db.select({ createdAt: schema.messages.createdAt, taskStatus: schema.messages.taskStatus })
+    .from(schema.messages).where(sql`${schema.messages.kind} = 'task'`);
+  const nowMs = Date.now();
+  const ageH = (d: Date) => Math.max(0, (nowMs - d.getTime()) / 3_600_000);
+  const openDates = taskDates.filter((t) => t.taskStatus !== "已完成");
+  const round1 = (n: number) => Math.round(n * 10) / 10;
   return {
     messages: rows.map(toMsg),
     goal: s?.goal ?? "",
     dispatchMode: s?.dispatchMode ?? "secretary",
+    maxRounds: s?.maxRounds ?? 6,
+    discussionRounds: s?.discussionRounds ?? 1,
+    memberConfigs: AGENTS.map((m) => {
+      const c = configRows.find((r) => r.memberId === m.id);
+      return { memberId: m.id, role: c?.role ?? m.role, goal: c?.goal ?? m.goal, skills: c?.skills ?? m.skills, style: c?.style ?? "", customized: !!c };
+    }),
+    traces: traceRows.reverse().map((t) => ({ id: t.id, kind: t.kind, memberId: t.memberId, title: t.title, detail: t.detail, messageId: t.messageId, createdAt: t.createdAt.toISOString() })),
     connections,
     hasMoreBefore,
     stats: {
@@ -254,6 +333,9 @@ async function loadState(
         const r = assigneeRows.find((x) => x.name === a.name);
         return { name: a.name, open: r?.open ?? 0, done: r?.done ?? 0 };
       }),
+      completionRate: (statsRow?.tasks ?? 0) > 0 ? Math.round(((statsRow?.doneTasks ?? 0) / (statsRow?.tasks ?? 1)) * 100) : 0,
+      avgTaskAgeHours: taskDates.length ? round1(taskDates.reduce((sum, t) => sum + ageH(t.createdAt), 0) / taskDates.length) : 0,
+      openAvgAgeHours: openDates.length ? round1(openDates.reduce((sum, t) => sum + ageH(t.createdAt), 0) / openDates.length) : 0,
     },
   };
 }
@@ -283,7 +365,7 @@ function mentionedAgents(text: string) {
   );
 }
 
-type MemberLike = { id: string; name: string; role: string; goal?: string; skills?: string };
+type MemberLike = { id: string; name: string; role: string; goal?: string; skills?: string; style?: string };
 
 async function agentReplies(
   ctx: Ctx,
@@ -305,13 +387,15 @@ async function agentReplies(
     return `${m.name}：${label}`;
   }).join("；");
 
+  const effective = await effectiveMembers(ctx);
+  const enriched = responders.map((r) => effective.find((e) => e.id === r.id) ?? r);
   try {
-    const ids = responders.map((r) => r.id);
+    const ids = enriched.map((r) => r.id);
     const result = await ctx.inference.complete(
       `你在「AI TEAM 团队群聊」里扮演多位 AI 成员，群主 Gao 刚说了话，需要指定成员在群里回复。
 
 成员与分工：
-${responders.map((r) => `- ${r.id}：${r.name}，${r.role}${r.goal ? `；目标：${r.goal}` : ""}${r.skills ? `；擅长：${r.skills}` : ""}`).join("\n")}
+${enriched.map((r) => `- ${r.id}：${r.name}，${r.role}${r.goal ? `；目标：${r.goal}` : ""}${r.skills ? `；擅长：${r.skills}` : ""}${r.style ? `；发言风格：${r.style}` : ""}`).join("\n")}
 
 当前目标：${setting?.goal || "还没定"}
 接入状态：Muse 秘书pp 已接入并负责转派；${accessNote}。除秘书外，不要声称自己已经直连外部账号执行了操作；派活先确认接单和第一步，真实执行结果由秘书转派后回贴。
@@ -331,7 +415,7 @@ ${context}
     if (valid.length) {
       // Keep responder order, one reply each; fill any member the model
       // skipped so @全员报数 never silently drops someone.
-      return responders.map((r) => {
+      return enriched.map((r) => {
         const found = valid.find((v) => v.senderId === r.id);
         return { senderId: r.id, text: found ? found.text.trim() : (FALLBACK[r.id] ?? "收到，在线。") };
       });
@@ -339,7 +423,7 @@ ${context}
   } catch {
     // fall through to canned replies
   }
-  return responders.map((r) => ({ senderId: r.id, text: FALLBACK[r.id] ?? "收到，在线。" }));
+  return enriched.map((r) => ({ senderId: r.id, text: FALLBACK[r.id] ?? "收到，在线。" }));
 }
 
 async function insertReplies(ctx: Ctx, replies: { senderId: string; text: string }[]) {
@@ -437,10 +521,26 @@ export const Actions = {
             )
             .join("\n")}`
         : "";
-      await insertReplies(
-        ctx,
-        await agentReplies(ctx, responders, context + taskContext, { discussion }),
-      );
+      const maxRounds = Math.min(Math.max(setting?.maxRounds ?? 6, 1), 18);
+      const capped = responders.slice(0, maxRounds);
+      await addTrace(ctx, "decision", "muse",
+        `调度决策：${MODE_LABEL[mode]}${discussion ? ` · 全员讨论 ${setting?.discussionRounds ?? 1} 轮` : ""}`,
+        `回复成员：${capped.map((r) => r.name).join("、")}（上限 ${maxRounds} 条）· 群主说：${args.text.slice(0, 60)}`);
+      if (discussion && (setting?.discussionRounds ?? 1) > 1) {
+        let ctxText = context + taskContext;
+        let budget = maxRounds;
+        for (let round = 1; round <= (setting?.discussionRounds ?? 1) && budget > 0; round++) {
+          const roundResponders = capped.slice(0, budget);
+          const replies = await agentReplies(ctx, roundResponders,
+            `${ctxText}\n\n这是全员讨论第 ${round}/${setting?.discussionRounds} 轮${round > 1 ? "，请回应上一轮观点、推进共识，不要重复" : ""}。`,
+            { discussion: true });
+          await insertReplies(ctx, replies);
+          budget -= replies.length;
+          ctxText += "\n" + replies.map((r) => `${nameOf(r.senderId)}：${r.text}`).join("\n");
+        }
+      } else {
+        await insertReplies(ctx, await agentReplies(ctx, capped, context + taskContext, { discussion }));
+      }
       ctx.invalidateQueries();
       return loadState(ctx);
     },
@@ -470,6 +570,7 @@ export const Actions = {
           kind: "system",
           text: `调度模式已切换为「${MODE_LABEL[args.mode]}」：${note}。@成员或 @全员不受影响。`,
         });
+        await addTrace(ctx, "decision", "muse", `调度模式切换为「${MODE_LABEL[args.mode]}」`, note);
       }
       ctx.invalidateQueries();
       return loadState(ctx);
@@ -491,7 +592,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const assignee = AGENTS.find((a) => a.id === args.assigneeId);
       if (!assignee) throw new Error("派活对象不存在，重新选一位成员");
-      await db.insert(schema.messages).values({
+      const [cardRow] = await db.insert(schema.messages).values({
         senderId: "gao",
         kind: "task",
         text: args.detail,
@@ -501,7 +602,8 @@ export const Actions = {
         taskExpectedOutput: args.expectedOutput || null,
         taskPriority: args.priority,
         taskStage: "待执行",
-      });
+      }).returning({ id: schema.messages.id });
+      await addTrace(ctx, "dispatch", assignee.id, `派卡：${args.title}`, `派给 ${assignee.name} · ${args.priority}优先级${args.expectedOutput ? ` · 预期：${args.expectedOutput}` : ""}`, cardRow?.id ?? null);
       const replies = await agentReplies(
         ctx,
         [assignee],
@@ -550,6 +652,7 @@ export const Actions = {
           kind: "system",
           text: `任务【${task.taskTitle}】已送审到审查席 DeepSeek，审查后由群主确认是否完成。`,
         });
+        await addTrace(ctx, "review", "deepseek", `送审：${task.taskTitle}`, `负责人 ${assignee.name} → 审查席 DeepSeek（审批门）`, task.id);
         const reviewer = AGENTS.find((a) => a.id === "deepseek") ?? assignee;
         const replies = await agentReplies(
           ctx,
@@ -577,6 +680,9 @@ export const Actions = {
           kind: "system",
           text: `任务【${task.taskTitle}】阶段推进：${stage} → ${nextStage}。`,
         });
+        await addTrace(ctx, nextStage === "已完成" ? "complete" : nextStage === "审查中" ? "review" : "advance",
+          nextStage === "审查中" ? "deepseek" : assignee.id,
+          `${nextStage === "已完成" ? "完成" : "推进"}：${task.taskTitle}`, `${stage} → ${nextStage} · 负责人 ${assignee.name}`, task.id);
         if (nextStage === "审查中") {
           const reviewer = AGENTS.find((a) => a.id === "deepseek") ?? assignee;
           const replies = await agentReplies(
@@ -626,6 +732,7 @@ export const Actions = {
         kind: "system",
         text: `任务【${task.taskTitle}】已交接：${from} → ${target.name}。`,
       });
+      await addTrace(ctx, "handoff", target.id, `交接：${task.taskTitle}`, `${from} → ${target.name}`, task.id);
       const replies = await agentReplies(
         ctx,
         [target],
@@ -655,6 +762,7 @@ export const Actions = {
           kind: "system",
           text: `当前目标已定：${args.goal}`,
         });
+        await addTrace(ctx, "goal", "muse", `定目标：${args.goal}`, "自动拆成方案→实现→审查→验收四张 SOP 卡");
         // MetaGPT/ChatDev-style SOP pipeline: 方案→实现→审查→验收, one card each.
         const short = args.goal.length > 40 ? `${args.goal.slice(0, 40)}…` : args.goal;
         const sop: {
@@ -871,6 +979,7 @@ export const Actions = {
           : `汇报一下：当前目标「${setting?.goal || "还没定"}」，现在没有进行中的任务卡${done.length ? `，已完成 ${done.length} 张` : ""}。${setting?.goal ? "可以按目标再派下一批卡。" : "建议先定个当前目标，我来拆成 SOP 任务卡。 "}`;
       }
       await db.insert(schema.messages).values({ senderId: "muse", kind: "agent", text });
+      await addTrace(ctx, "summary", "muse", "秘书汇总进度", `进行中 ${open.length} · 已完成 ${done.length}`);
       ctx.invalidateQueries();
       return loadState(ctx);
     },
@@ -885,6 +994,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
       await db.delete(schema.messages);
+      await db.delete(schema.traces);
       await db
         .insert(schema.settings)
         .values({ id: 1, goal: setting?.goal ?? "", seeded: true })
@@ -893,4 +1003,195 @@ export const Actions = {
       return loadState(ctx);
     },
   }),
+  updateMemberConfig: defineAction({
+    description: "编辑成员的角色、目标、擅长和发言风格，保存后立即影响他在群里的回复。",
+    request: z.object({
+      memberId: z.string().min(1),
+      role: z.string().trim().min(1).max(40),
+      goal: z.string().trim().min(1).max(120),
+      skills: z.string().trim().min(1).max(160),
+      style: z.string().trim().max(120).default(""),
+    }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const member = AGENTS.find((m) => m.id === args.memberId);
+      if (!member) throw new Error("这位成员不能配置");
+      const db = ctx.db<typeof schema>();
+      await db.insert(schema.memberConfigs).values({
+        memberId: args.memberId, role: args.role, goal: args.goal, skills: args.skills, style: args.style, updatedAt: new Date(),
+      }).onConflictDoUpdate({ target: schema.memberConfigs.memberId, set: { role: args.role, goal: args.goal, skills: args.skills, style: args.style, updatedAt: new Date() } });
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `${member.name} 的配置已更新：${args.role} · ${args.goal}${args.style ? ` · 风格：${args.style}` : ""}` });
+      await addTrace(ctx, "config", member.id, `配置成员：${member.name}`, `${args.role} · ${args.goal}`);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  resetMemberConfig: defineAction({
+    description: "把成员配置恢复为默认角色、目标和擅长。",
+    request: z.object({ memberId: z.string().min(1) }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      const member = AGENTS.find((m) => m.id === args.memberId);
+      if (!member) throw new Error("这位成员不能配置");
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.memberConfigs).where(eq(schema.memberConfigs.memberId, args.memberId));
+      await addTrace(ctx, "config", member.id, `恢复默认配置：${member.name}`, `${member.role} · ${member.goal}`);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  applyTemplate: defineAction({
+    description: "套用任务模板（做网站/写代码/查资料/做建模/写文档），按主题一键拆卡派给成员。",
+    request: z.object({
+      templateId: z.string().min(1),
+      topic: z.string().trim().max(120).default(""),
+    }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const template = TEMPLATES.find((t) => t.id === args.templateId);
+      if (!template) throw new Error("模板不存在，重新选一个");
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      const topic = args.topic || setting?.goal || template.name;
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `已套用「${template.name}」模板：${topic}，拆成 ${template.cards.length} 张卡（${template.desc}）。` });
+      for (const card of template.cards) {
+        const assignee = AGENTS.find((a) => a.id === card.assigneeId);
+        if (!assignee) continue;
+        const [row] = await db.insert(schema.messages).values({
+          senderId: "gao", kind: "task",
+          text: `${card.detail}。主题：${topic}`,
+          taskTitle: `【${card.step}】${topic.slice(0, 40)}`,
+          taskAssignee: assignee.name, taskStatus: "进行中",
+          taskExpectedOutput: card.expectedOutput, taskPriority: card.priority, taskStage: "待执行",
+        }).returning({ id: schema.messages.id });
+        await addTrace(ctx, "dispatch", assignee.id, `模板派卡：【${card.step}】${topic.slice(0, 40)}`, `派给 ${assignee.name} · ${template.name}模板`, row?.id ?? null);
+      }
+      await addTrace(ctx, "template", "muse", `套用模板「${template.name}」`, topic);
+      const replies = await agentReplies(ctx, AGENTS.filter((a) => a.id === "muse"),
+        `群主套用了「${template.name}」模板，主题：${topic}，已拆成 ${template.cards.length} 张卡：${template.cards.map((c) => `【${c.step}】派 ${AGENTS.find((a) => a.id === c.assigneeId)?.name}`).join("、")}。请在群里说明顺序和群主需要确认的节点。`);
+      await insertReplies(ctx, replies);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  setTermination: defineAction({
+    description: "设置终止条件：单次最多回复条数和全员讨论轮数，防止讨论无限刷屏。",
+    request: z.object({
+      maxRounds: z.number().int().min(1).max(18),
+      discussionRounds: z.number().int().min(1).max(3),
+    }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      await db.insert(schema.settings).values({ id: 1, goal: setting?.goal ?? "", seeded: true, maxRounds: args.maxRounds, discussionRounds: args.discussionRounds })
+        .onConflictDoUpdate({ target: schema.settings.id, set: { maxRounds: args.maxRounds, discussionRounds: args.discussionRounds } });
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `终止条件已更新：单次最多 ${args.maxRounds} 条回复 · 全员讨论 ${args.discussionRounds} 轮，到限自动停。` });
+      await addTrace(ctx, "config", "muse", "更新终止条件", `最多 ${args.maxRounds} 条 · 讨论 ${args.discussionRounds} 轮`);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  exportData: defineAction({
+    description: "导出群聊与任务为 JSON（可再导入）和 Markdown 报告。",
+    request: z.object({}),
+    response: z.object({ json: z.string(), markdown: z.string() }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      const all = await db.select().from(schema.messages).orderBy(schema.messages.id).limit(2000);
+      const configs = await db.select().from(schema.memberConfigs);
+      const traceRows = await db.select().from(schema.traces).orderBy(schema.traces.id).limit(500);
+      const nameOf = (id: string) => MEMBERS.find((m) => m.id === id)?.name ?? "系统";
+      const payload = {
+        app: "ai-team-group-chat", version: 1, exportedAt: new Date().toISOString(),
+        goal: setting?.goal ?? "", dispatchMode: setting?.dispatchMode ?? "secretary",
+        maxRounds: setting?.maxRounds ?? 6, discussionRounds: setting?.discussionRounds ?? 1,
+        memberConfigs: configs.map((c) => ({ memberId: c.memberId, role: c.role, goal: c.goal, skills: c.skills, style: c.style })),
+        messages: all.map((m) => ({ senderId: m.senderId, kind: m.kind, text: m.text, taskTitle: m.taskTitle, taskAssignee: m.taskAssignee, taskStatus: m.taskStatus, taskExpectedOutput: m.taskExpectedOutput, taskPriority: m.taskPriority, taskStage: m.taskStage, createdAt: m.createdAt.toISOString() })),
+      };
+      const tasks = all.filter((m) => m.kind === "task");
+      const done = tasks.filter((m) => m.taskStatus === "已完成");
+      const md = [
+        `# AI TEAM 团队群聊报告`, ``,
+        `- 导出时间：${new Date().toLocaleString("zh-CN")}`,
+        `- 当前目标：${setting?.goal || "还没定"}`,
+        `- 调度模式：${MODE_LABEL[setting?.dispatchMode ?? "secretary"]} · 单次上限 ${setting?.maxRounds ?? 6} 条 · 讨论 ${setting?.discussionRounds ?? 1} 轮`,
+        `- 消息 ${all.length} 条 · 任务卡 ${tasks.length} 张（完成 ${done.length}，完成率 ${tasks.length ? Math.round((done.length / tasks.length) * 100) : 0}%）`,
+        ``, `## 任务卡`, ``,
+        ...(tasks.length ? tasks.map((t) => `- [${t.taskStatus === "已完成" ? "x" : " "}] ${t.taskTitle} · ${t.taskAssignee} · ${t.taskStage ?? ""} · ${t.taskPriority}优先级${t.taskExpectedOutput ? ` · 预期：${t.taskExpectedOutput}` : ""}`) : ["- 暂无任务卡"]),
+        ``, `## 运行轨迹`, ``,
+        ...(traceRows.length ? traceRows.slice(-60).map((t) => `- ${t.createdAt.toLocaleString("zh-CN")} ${t.title}${t.detail ? `（${t.detail}）` : ""}`) : ["- 暂无轨迹"]),
+        ``, `## 群聊记录`, ``,
+        ...all.map((m) => m.kind === "task" ? `- **任务卡 ${m.taskTitle}** 派给 ${m.taskAssignee}（${m.taskStage ?? ""}）${m.text ? `：${m.text}` : ""}` : `- **${nameOf(m.senderId)}**：${m.text}`),
+        ``,
+      ].join("\n");
+      return { json: JSON.stringify(payload, null, 2), markdown: md };
+    },
+  }),
+
+  importData: defineAction({
+    description: "导入之前导出的群聊 JSON，替换当前消息、目标和成员配置（登录状态保留）。",
+    request: z.object({ json: z.string().min(2).max(800000) }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(args.json); } catch { throw new Error("这不是有效的 JSON，检查粘贴内容"); }
+      const schemaIn = z.object({
+        goal: z.string().max(200).default(""),
+        dispatchMode: z.enum(DISPATCH_MODES).default("secretary"),
+        maxRounds: z.number().int().min(1).max(18).default(6),
+        discussionRounds: z.number().int().min(1).max(3).default(1),
+        memberConfigs: z.array(z.object({
+          memberId: z.string(), role: z.string().max(40), goal: z.string().max(120),
+          skills: z.string().max(160), style: z.string().max(120).default(""),
+        })).max(20).default([]),
+        messages: z.array(z.object({
+          senderId: z.string().max(40), kind: z.enum(["user", "agent", "system", "task"]),
+          text: z.string().max(4000),
+          taskTitle: z.string().max(200).nullable().default(null),
+          taskAssignee: z.string().max(60).nullable().default(null),
+          taskStatus: z.enum(["进行中", "已完成"]).nullable().default(null),
+          taskExpectedOutput: z.string().max(400).nullable().default(null),
+          taskPriority: z.enum(["高", "中", "低"]).default("中"),
+          taskStage: z.enum(TASK_STAGES).nullable().default(null),
+          createdAt: z.string().optional(),
+        })).max(2000),
+      });
+      const data = schemaIn.safeParse(parsed);
+      if (!data.success) throw new Error("导入格式不对，请用本群导出的 JSON");
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.messages);
+      await db.delete(schema.traces);
+      await db.delete(schema.memberConfigs);
+      for (const m of data.data.messages) {
+        const when = m.createdAt ? new Date(m.createdAt) : new Date();
+        await db.insert(schema.messages).values({
+          senderId: m.senderId, kind: m.kind, text: m.text, taskTitle: m.taskTitle,
+          taskAssignee: m.taskAssignee, taskStatus: m.taskStatus,
+          taskExpectedOutput: m.taskExpectedOutput, taskPriority: m.taskPriority,
+          taskStage: m.taskStage, createdAt: Number.isNaN(when.getTime()) ? new Date() : when,
+        });
+      }
+      for (const c of data.data.memberConfigs) {
+        if (!AGENTS.some((a) => a.id === c.memberId)) continue;
+        await db.insert(schema.memberConfigs).values({ ...c, updatedAt: new Date() });
+      }
+      await db.insert(schema.settings).values({ id: 1, goal: data.data.goal, seeded: true, dispatchMode: data.data.dispatchMode, maxRounds: data.data.maxRounds, discussionRounds: data.data.discussionRounds })
+        .onConflictDoUpdate({ target: schema.settings.id, set: { goal: data.data.goal, seeded: true, dispatchMode: data.data.dispatchMode, maxRounds: data.data.maxRounds, discussionRounds: data.data.discussionRounds } });
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `已导入 ${data.data.messages.length} 条记录，目标和成员配置已恢复，登录状态保留。` });
+      await addTrace(ctx, "import", "muse", `导入群聊数据`, `${data.data.messages.length} 条消息 · ${data.data.memberConfigs.length} 份成员配置`);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
 } satisfies ActionsModule;

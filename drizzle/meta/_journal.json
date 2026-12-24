@@ -36,6 +36,13 @@
       "when": 1798099800316,
       "tag": "0005_dispatch_mode_and_task_sop_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798101944336,
+      "tag": "0006_workbench_traces_member_configs_termination",
+      "breakpoints": true
     }
   ]
 }

@@ -17,7 +17,30 @@ type Msg = State["messages"][number];
 type Conn = State["connections"][number];
 type ConnStatus = Conn["status"];
 type Filter = "all" | "tasks" | "open" | "done";
-type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff" | "board";
+type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff" | "board" | "templates" | "termination" | "export" | "editMember";
+type View = "chat" | "workflow" | "board" | "trace" | "overview";
+const VIEWS: { id: View; label: string }[] = [
+  { id: "chat", label: "群聊" }, { id: "workflow", label: "工作流" },
+  { id: "board", label: "看板" }, { id: "trace", label: "轨迹" }, { id: "overview", label: "概览" },
+];
+const TEMPLATES_UI = [
+  { id: "website", name: "做网站", desc: "方案→界面→实现→审查", icon: "◐" },
+  { id: "code", name: "写代码", desc: "设计→实现→审查→补齐", icon: "</>" },
+  { id: "research", name: "查资料", desc: "定问题→搜集→核对→成文", icon: "⌕" },
+  { id: "modeling", name: "做建模", desc: "对照→建模→体验验收→审查", icon: "⬡" },
+  { id: "doc", name: "写文档", desc: "提纲→初稿→审查→润色", icon: "☰" },
+];
+const TRACE_LABEL: Record<string, string> = {
+  dispatch: "派卡", decision: "调度", handoff: "交接", review: "送审/审批门",
+  complete: "完成", advance: "推进", goal: "定目标", template: "模板",
+  config: "配置", system: "系统", import: "导入", summary: "汇总",
+};
+function downloadText(filename: string, text: string, type: string) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
 type DispatchMode = State["dispatchMode"];
 type Priority = Msg["taskPriority"];
 type Presence = "online" | "pending" | "offline";
@@ -227,6 +250,18 @@ export function App() {
   const [showJump, setShowJump] = useState(false);
   const [newCount, setNewCount] = useState(0);
   const [copiedExport, setCopiedExport] = useState(false);
+  const [view, setView] = useState<View>("chat");
+  const [traceFilter, setTraceFilter] = useState<string>("all");
+  const [templateTopic, setTemplateTopic] = useState("");
+  const [editRole, setEditRole] = useState("");
+  const [editGoal, setEditGoal] = useState("");
+  const [editSkills, setEditSkills] = useState("");
+  const [editStyle, setEditStyle] = useState("");
+  const [termMax, setTermMax] = useState(6);
+  const [termRounds, setTermRounds] = useState(1);
+  const [exported, setExported] = useState<{ json: string; markdown: string } | null>(null);
+  const [importText, setImportText] = useState("");
+  const [confirmImport, setConfirmImport] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -248,7 +283,11 @@ export function App() {
   const goal = latest?.goal ?? "";
   const dispatchMode: DispatchMode = latest?.dispatchMode ?? "secretary";
   const connections = latest?.connections ?? [];
-  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [] };
+  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [], completionRate: 0, avgTaskAgeHours: 0, openAvgAgeHours: 0 };
+  const memberConfigs = latest?.memberConfigs ?? [];
+  const traces = latest?.traces ?? [];
+  const configOf = useCallback((id: string) => memberConfigs.find((c) => c.memberId === id), [memberConfigs]);
+  const roleOf = useCallback((id: string) => configOf(id)?.role ?? memberOf(id)?.role ?? "", [configOf]);
   const connOf = useCallback(
     (id: string) => connections.find((c) => c.memberId === id),
     [connections],
@@ -428,8 +467,38 @@ export function App() {
     onSuccess: (data) => { apply(data); setSheet(null); },
     onError,
   });
+  const updateConfig = useMutation({
+    mutationFn: (v: { memberId: string; role: string; goal: string; skills: string; style: string }) => api.updateMemberConfig(v),
+    onSuccess: (data) => { apply(data); setSheet("member"); },
+    onError,
+  });
+  const resetConfig = useMutation({
+    mutationFn: (memberId: string) => api.resetMemberConfig({ memberId }),
+    onSuccess: apply, onError,
+  });
+  const applyTemplate = useMutation({
+    mutationFn: (v: { templateId: string; topic: string }) => api.applyTemplate(v),
+    onSuccess: (data) => { apply(data); setSheet(null); setView("workflow"); },
+    onError,
+  });
+  const setTermination = useMutation({
+    mutationFn: (v: { maxRounds: number; discussionRounds: number }) => api.setTermination(v),
+    onSuccess: (data) => { apply(data); setSheet(null); },
+    onError,
+  });
+  const exportMut = useMutation({
+    mutationFn: () => api.exportData({}),
+    onSuccess: (data) => setExported(data),
+    onError,
+  });
+  const importMut = useMutation({
+    mutationFn: (json: string) => api.importData({ json }),
+    onSuccess: (data) => { applyFresh(data); setSheet(null); setImportText(""); setConfirmImport(false); setView("chat"); },
+    onError,
+  });
 
   const busy =
+    applyTemplate.isPending ||
     send.isPending ||
     summary.isPending ||
     dispatch.isPending ||
@@ -448,7 +517,9 @@ export function App() {
             ? "接收人正在接单…"
             : summary.isPending
               ? "Muse 秘书pp 正在汇总进度…"
-              : "";
+              : applyTemplate.isPending
+                ? "秘书正在按模板拆卡…"
+                : "";
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
@@ -583,6 +654,7 @@ export function App() {
     staleTime: 10_000,
   });
   const jumpToMessage = async (id: number) => {
+    setView("chat");
     setQuery("");
     setFilter("all");
     setSearchOpen(false);
@@ -729,7 +801,17 @@ export function App() {
           </button>
         </div>
 
-        {searchOpen && (
+        <nav aria-label="工作台视图" className="flex gap-1.5 px-4 pb-3">
+          {VIEWS.map((v) => (
+            <button key={v.id} type="button" aria-label={`切换到${v.label}视图`} aria-pressed={view === v.id}
+              onClick={() => setView(v.id)}
+              className={`flex-1 rounded-full py-2 text-[14px] font-semibold ${view === v.id ? "bg-[var(--text)] text-[var(--bg)]" : "bg-[var(--surface)] ring-1 ring-[var(--border)]"}`}>
+              {v.label}{v.id === "trace" && traces.length ? ` ${traces.length}` : ""}
+            </button>
+          ))}
+        </nav>
+
+        {searchOpen && view === "chat" && (
           <div className="border-t border-[var(--border)] px-4 py-3">
             <div className="flex items-center gap-2">
               <input
@@ -833,8 +915,24 @@ export function App() {
         )}
       </header>
 
+      {view !== "chat" && (
+        <WorkbenchPanel
+          view={view} goal={goal} messages={messages} stats={stats} traces={traces}
+          traceFilter={traceFilter} setTraceFilter={setTraceFilter}
+          presenceOf={presenceOf} roleOf={roleOf} loggedCount={loggedCount}
+          hasMore={!!state.hasNextPage}
+          onJump={jumpToMessage}
+          onGoal={() => { setGoalDraft(goal); setSheet("goal"); }}
+          onTemplates={() => { setTemplateTopic(goal); setSheet("templates"); }}
+          onTask={() => setSheet("task")}
+          onLogin={() => setSheet("login")}
+          onSummary={() => summary.mutate()} summaryBusy={summary.isPending}
+          onMember={onMemberCard}
+        />
+      )}
+
       {/* Messages */}
-      <div className="relative min-h-0 flex-1">
+      <div className={`relative min-h-0 flex-1 ${view === "chat" ? "" : "hidden"}`}>
         <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="群聊消息" className="h-full overflow-y-auto px-4 py-4">
           {state.isPending && (
             <p className="py-10 text-center text-sm text-[var(--faint)]">正在进群…</p>
@@ -869,10 +967,12 @@ export function App() {
                   <Avatar key={m.id} id={m.id} size={38} presence={presenceOf(m.id)} />
                 ))}
               </div>
-              <p className="mt-4 text-[17px] font-bold">群里还空着</p>
-              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-                先定个当前目标让秘书拆分，或直接派第一张任务卡。
-              </p>
+              <p className="mt-4 text-[17px] font-bold">三步上手这个工作台</p>
+              <ol className="mx-auto mt-3 flex max-w-xs flex-col gap-2 text-left text-sm leading-relaxed text-[var(--dim)]">
+                <li className="rounded-2xl bg-[var(--surface)] px-4 py-2.5 ring-1 ring-[var(--border)]"><b className="text-[var(--text)]">1 定目标</b>　秘书自动拆成方案→实现→审查→验收四张卡</li>
+                <li className="rounded-2xl bg-[var(--surface)] px-4 py-2.5 ring-1 ring-[var(--border)]"><b className="text-[var(--text)]">2 套模板或派卡</b>　做网站/写代码/做建模一键拆卡，不用手搭画布</li>
+                <li className="rounded-2xl bg-[var(--surface)] px-4 py-2.5 ring-1 ring-[var(--border)]"><b className="text-[var(--text)]">3 看工作流推进</b>　点节点定位任务，送审过审批门再完成</li>
+              </ol>
               <div className="mt-5 flex justify-center gap-2">
                 <button
                   type="button"
@@ -886,10 +986,10 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSheet("task")}
+                  onClick={() => { setTemplateTopic(goal); setSheet("templates"); }}
                   className="rounded-full bg-[var(--surface)] px-5 py-2.5 font-semibold shadow-sm ring-1 ring-[var(--border)]"
                 >
-                  发任务卡
+                  套模板拆卡
                 </button>
               </div>
             </div>
@@ -946,6 +1046,7 @@ export function App() {
                     onReview={onTaskReview}
                     onHandoff={onTaskHandoff}
                     onMember={onMemberCard}
+                    roleLabel={roleOf(msg.senderId)}
                   />
                 </div>
               );
@@ -980,8 +1081,8 @@ export function App() {
       </div>
 
       {/* Composer */}
-      <footer className="pb-safe shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-3 pt-2">
-        <div className="grid grid-cols-4 gap-2 pb-2">
+      <footer className={`pb-safe shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-3 pt-2 ${view === "chat" ? "" : "hidden"}`}>
+        <div className="grid grid-cols-5 gap-1.5 pb-2">
           <button
             type="button"
             disabled={busy}
@@ -989,17 +1090,28 @@ export function App() {
               setError("");
               send.mutate("@全员报数");
             }}
-            className="truncate rounded-full bg-[var(--surface)] px-2 py-2 text-[13.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
+            aria-label="@全员报数"
+            className="truncate rounded-full bg-[var(--surface)] px-1 py-2 text-[12.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
           >
-            @全员报数
+            全员报数
           </button>
           <button
             type="button"
             disabled={busy}
+            aria-label="发任务卡"
             onClick={() => setSheet("task")}
-            className="truncate rounded-full bg-[var(--surface)] px-2 py-2 text-[13.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
+            className="truncate rounded-full bg-[var(--surface)] px-1 py-2 text-[12.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
           >
-            发任务卡
+            任务卡
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            aria-label="打开任务模板库"
+            onClick={() => { setTemplateTopic(goal); setSheet("templates"); }}
+            className="truncate rounded-full bg-[var(--surface)] px-1 py-2 text-[12.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
+          >
+            模板
           </button>
           <button
             type="button"
@@ -1088,6 +1200,14 @@ export function App() {
         </form>
       </footer>
 
+      {view !== "chat" && (
+        <div className="pb-safe flex shrink-0 gap-2 border-t border-[var(--border)] bg-[var(--bg)] px-3 pt-2 pb-2">
+          <button type="button" onClick={() => setView("chat")} className="flex-1 rounded-full bg-[var(--accent)] py-2.5 font-semibold text-[var(--on-accent)]">回群聊派活</button>
+          <button type="button" onClick={() => { setTemplateTopic(goal); setSheet("templates"); }} className="flex-1 rounded-full bg-[var(--surface)] py-2.5 font-semibold shadow-sm ring-1 ring-[var(--border)]">一键模板拆卡</button>
+          <button type="button" aria-label={`登录接入，已标记 ${loggedCount}/5`} onClick={() => setSheet("login")} className="flex-1 rounded-full bg-[var(--surface)] py-2.5 font-semibold shadow-sm ring-1 ring-[var(--border)]">登录 {loggedCount}/5</button>
+        </div>
+      )}
+
       {/* Sheets */}
       {sheet && (
         <div className="fixed inset-0 z-20 flex items-end justify-center bg-black/35" role="dialog" aria-modal="true">
@@ -1128,7 +1248,7 @@ export function App() {
                       >
                         <p className="font-semibold">{m.name}</p>
                         <p className="text-sm text-[var(--faint)]">
-                          {m.role} ·{" "}
+                          {roleOf(m.id)}{configOf(m.id)?.customized ? "（已自定义）" : ""} ·{" "}
                           {m.id === "gao"
                             ? "群主"
                             : m.id === "muse"
@@ -1410,6 +1530,11 @@ export function App() {
                     </button>
                   ))}
                 </div>
+                <button type="button" onClick={() => { setTermMax(latest?.maxRounds ?? 6); setTermRounds(latest?.discussionRounds ?? 1); setSheet("termination"); }}
+                  className="mt-3 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3.5 text-left ring-1 ring-[var(--border)]">
+                  <span className="font-semibold">终止条件</span>
+                  <span className="mt-0.5 block text-sm text-[var(--dim)]">单次最多 {latest?.maxRounds ?? 6} 条回复 · 全员讨论 {latest?.discussionRounds ?? 1} 轮，点这里调整</span>
+                </button>
                 {error && (
                   <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">
                     {error}
@@ -1430,7 +1555,7 @@ export function App() {
                       <div className="min-w-0">
                         <h2 className="text-lg font-bold">{m.name}</h2>
                         <p className="text-sm text-[var(--faint)]">
-                          {m.role} ·{" "}
+                          {roleOf(m.id)} ·{" "}
                           {m.id === "gao"
                             ? "群主"
                             : m.id === "muse"
@@ -1442,11 +1567,11 @@ export function App() {
                     <dl className="mt-4 flex flex-col gap-3 text-[15px] leading-relaxed">
                       <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
                         <dt className="text-[13px] font-semibold text-[var(--faint)]">目标</dt>
-                        <dd className="mt-0.5">{m.goal}</dd>
+                        <dd className="mt-0.5">{configOf(m.id)?.goal ?? m.goal}</dd>
                       </div>
                       <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
                         <dt className="text-[13px] font-semibold text-[var(--faint)]">擅长领域</dt>
-                        <dd className="mt-0.5">{m.skills}</dd>
+                        <dd className="mt-0.5">{configOf(m.id)?.skills ?? m.skills}</dd>
                       </div>
                       {m.id !== "gao" && (() => {
                         const row = stats.byAssignee.find((r) => r.name === m.name);
@@ -1457,6 +1582,12 @@ export function App() {
                           </div>
                         ) : null;
                       })()}
+                      {configOf(m.id)?.style && (
+                        <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                          <dt className="text-[13px] font-semibold text-[var(--faint)]">发言风格</dt>
+                          <dd className="mt-0.5">{configOf(m.id)?.style}</dd>
+                        </div>
+                      )}
                       {conn?.accountLabel && (
                         <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
                           <dt className="text-[13px] font-semibold text-[var(--faint)]">账号备注</dt>
@@ -1465,7 +1596,14 @@ export function App() {
                       )}
                     </dl>
                     {m.id !== "gao" && (
-                      <div className="mt-4 flex gap-2">
+                      <button type="button" aria-label={`配置 ${m.name} 的角色和风格`}
+                        onClick={() => { const c = configOf(m.id); setEditRole(c?.role ?? m.role); setEditGoal(c?.goal ?? m.goal); setEditSkills(c?.skills ?? m.skills); setEditStyle(c?.style ?? ""); setError(""); setSheet("editMember"); }}
+                        className="mt-4 h-12 w-full rounded-full bg-[var(--accent-soft)] font-semibold text-[var(--accent)]">
+                        配置角色 / 目标 / 发言风格
+                      </button>
+                    )}
+                    {m.id !== "gao" && (
+                      <div className="mt-2 flex gap-2">
                         <button
                           type="button"
                           aria-label={`点名 ${m.name}`}
@@ -1615,6 +1753,124 @@ export function App() {
               </>
             )}
 
+            {sheet === "templates" && (
+              <>
+                <h2 className="pr-10 text-lg font-bold">任务模板库 · 一键拆卡</h2>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">不用手搭画布：写主题、点模板，秘书立刻拆成 4 张卡派给对应成员，在「工作流」视图里推进。</p>
+                <label className="mt-4 block text-sm font-medium" htmlFor="template-topic">主题（不填就用当前目标）</label>
+                <input id="template-topic" aria-label="模板主题" value={templateTopic} onChange={(e) => setTemplateTopic(e.target.value)}
+                  placeholder={goal || "比如：学校建模还原到 7 分"} {...FIELDS.applyTemplate.topic}
+                  className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                {error && <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">{error}</p>}
+                <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {TEMPLATES_UI.map((t) => (
+                    <button key={t.id} type="button" aria-label={`套用模板：${t.name}`} disabled={applyTemplate.isPending}
+                      onClick={() => { setError(""); applyTemplate.mutate({ templateId: t.id, topic: templateTopic.trim() }); }}
+                      className="rounded-2xl bg-[var(--surface-2)] px-4 py-3.5 text-left ring-1 ring-[var(--border)] disabled:opacity-50">
+                      <span className="flex items-center gap-2 font-bold"><span aria-hidden className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[13px] text-[var(--accent)]">{t.icon}</span>{t.name}</span>
+                      <span className="mt-1.5 block text-[13px] text-[var(--dim)]">{t.desc}</span>
+                      <span className="mt-1 block text-[13px] font-semibold text-[var(--accent)]">{applyTemplate.isPending ? "拆卡中…" : "一键拆卡 →"}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {sheet === "termination" && (
+              <>
+                <h2 className="pr-10 text-lg font-bold">终止条件</h2>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">防止全员讨论无限刷屏：到上限自动停。当前生效：单次最多 {latest?.maxRounds ?? 6} 条 · 讨论 {latest?.discussionRounds ?? 1} 轮。</p>
+                <p className="mt-5 text-sm font-medium">单次最多回复条数（1–18）</p>
+                <div className="mt-2 flex items-center gap-3">
+                  <button type="button" aria-label="减少单次回复上限" onClick={() => setTermMax((n) => Math.max(1, n - 1))} className="h-11 w-11 rounded-full bg-[var(--surface-3)] text-xl font-bold">−</button>
+                  <span className="min-w-16 text-center text-2xl font-bold" aria-live="polite">{termMax} 条</span>
+                  <button type="button" aria-label="增加单次回复上限" onClick={() => setTermMax((n) => Math.min(18, n + 1))} className="h-11 w-11 rounded-full bg-[var(--surface-3)] text-xl font-bold">+</button>
+                  <span className="text-[13px] text-[var(--faint)]">@全员是 6 条，讨论 2 轮最多 12 条</span>
+                </div>
+                <p className="mt-5 text-sm font-medium">全员讨论轮数（1–3）</p>
+                <div className="mt-2 flex gap-2">
+                  {[1, 2, 3].map((n) => (
+                    <button key={n} type="button" aria-label={`讨论 ${n} 轮`} aria-pressed={termRounds === n} onClick={() => setTermRounds(n)}
+                      className={`flex-1 rounded-full py-2.5 font-semibold ${termRounds === n ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface-3)]"}`}>{n} 轮</button>
+                  ))}
+                </div>
+                {error && <p role="alert" className="mt-3 text-[13px] text-[var(--danger)]">{error}</p>}
+                <button type="button" disabled={setTermination.isPending}
+                  onClick={() => { setError(""); setTermination.mutate({ maxRounds: termMax, discussionRounds: termRounds }); }}
+                  className="mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[16px] font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                  {setTermination.isPending ? "保存中…" : "保存终止条件"}
+                </button>
+              </>
+            )}
+
+            {sheet === "export" && (
+              <>
+                <h2 className="pr-10 text-lg font-bold">导出 / 导入</h2>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">JSON 可再导入恢复（消息、目标、成员配置）；Markdown 报告可发给别人看。登录状态不导出、导入时保留。</p>
+                {error && <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">{error}</p>}
+                <button type="button" disabled={exportMut.isPending} onClick={() => { setError(""); exportMut.mutate(); }}
+                  className="mt-4 h-12 w-full rounded-full bg-[var(--accent)] font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                  {exportMut.isPending ? "生成中…" : exported ? "重新生成导出" : "生成导出（JSON + Markdown 报告）"}
+                </button>
+                {exported && (
+                  <div className="mt-3 grid grid-cols-2 gap-2">
+                    <button type="button" aria-label="下载 JSON 备份" onClick={() => downloadText("ai-team-backup.json", exported.json, "application/json")} className="rounded-full bg-[var(--surface-3)] py-2.5 font-semibold">下载 JSON</button>
+                    <button type="button" aria-label="下载 Markdown 报告" onClick={() => downloadText("ai-team-report.md", exported.markdown, "text/markdown")} className="rounded-full bg-[var(--surface-3)] py-2.5 font-semibold">下载报告 .md</button>
+                    <button type="button" aria-label="复制 JSON 备份" onClick={async () => { if (await copyText(exported.json)) { setCopiedExport(true); window.setTimeout(() => setCopiedExport(false), 1800); } }} className="rounded-full bg-[var(--surface-3)] py-2.5 font-semibold">{copiedExport ? "已复制" : "复制 JSON"}</button>
+                    <button type="button" aria-label="复制 Markdown 报告" onClick={async () => { if (await copyText(exported.markdown)) { setCopiedExport(true); window.setTimeout(() => setCopiedExport(false), 1800); } }} className="rounded-full bg-[var(--surface-3)] py-2.5 font-semibold">复制报告</button>
+                  </div>
+                )}
+                <h3 className="mt-6 font-semibold">导入恢复</h3>
+                <p className="mt-1 text-[13.5px] text-[var(--dim)]">粘贴之前导出的 JSON，或选文件。导入会替换当前消息、目标和成员配置。</p>
+                <input type="file" accept=".json,application/json" aria-label="选择要导入的 JSON 文件"
+                  onChange={async (e) => { const f = e.target.files?.[0]; if (f) setImportText(await f.text()); }}
+                  className="mt-2.5 w-full text-sm" />
+                <textarea aria-label="粘贴要导入的 JSON" value={importText} onChange={(e) => { setImportText(e.target.value); setConfirmImport(false); }}
+                  placeholder="把导出的 JSON 粘贴到这里…" rows={4} {...FIELDS.importData.json}
+                  className="mt-2 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-[14px] outline-none placeholder:text-[var(--faint)]" />
+                {!confirmImport ? (
+                  <button type="button" disabled={!importText.trim()} onClick={() => setConfirmImport(true)}
+                    className="mt-3 h-12 w-full rounded-full bg-[var(--surface-3)] font-semibold disabled:opacity-40">导入这份 JSON…</button>
+                ) : (
+                  <div className="mt-3 flex gap-2">
+                    <button type="button" aria-label="取消导入" onClick={() => setConfirmImport(false)} className="h-12 flex-1 rounded-full bg-[var(--surface-3)] font-semibold">取消</button>
+                    <button type="button" aria-label="确认导入并替换当前记录" disabled={importMut.isPending}
+                      onClick={() => { setError(""); importMut.mutate(importText.trim()); }}
+                      className="h-12 flex-1 rounded-full bg-[var(--danger)] font-semibold text-white disabled:opacity-50">{importMut.isPending ? "导入中…" : "确认替换导入"}</button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {sheet === "editMember" && (
+              <form onSubmit={(e) => {
+                e.preventDefault();
+                if (!editRole.trim() || !editGoal.trim() || !editSkills.trim()) { setError("角色、目标、擅长都要填"); return; }
+                setError("");
+                updateConfig.mutate({ memberId: selectedMember, role: editRole.trim(), goal: editGoal.trim(), skills: editSkills.trim(), style: editStyle.trim() });
+              }}>
+                <h2 className="pr-10 text-lg font-bold">配置 {memberOf(selectedMember)?.name}</h2>
+                <p className="mt-1 text-sm text-[var(--dim)]">保存后立即生效：他之后在群里的回复会按新角色、目标和风格来。</p>
+                {error && <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">{error}</p>}
+                <label className="mt-4 block text-sm font-medium" htmlFor="edit-role">角色</label>
+                <input id="edit-role" value={editRole} onChange={(e) => setEditRole(e.target.value)} placeholder="比如：严厉审查官" {...FIELDS.updateMemberConfig.role} className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                <label className="mt-4 block text-sm font-medium" htmlFor="edit-goal">目标</label>
+                <input id="edit-goal" value={editGoal} onChange={(e) => setEditGoal(e.target.value)} placeholder="他负责把什么做好" {...FIELDS.updateMemberConfig.goal} className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                <label className="mt-4 block text-sm font-medium" htmlFor="edit-skills">擅长领域</label>
+                <input id="edit-skills" value={editSkills} onChange={(e) => setEditSkills(e.target.value)} placeholder="比如：找 bug、性能、边界情况" {...FIELDS.updateMemberConfig.skills} className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                <label className="mt-4 block text-sm font-medium" htmlFor="edit-style">发言风格（可不填）</label>
+                <input id="edit-style" value={editStyle} onChange={(e) => setEditStyle(e.target.value)} placeholder="比如：毒舌但给方案、先结论后理由" {...FIELDS.updateMemberConfig.style} className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                <button type="submit" disabled={updateConfig.isPending} className="mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[16px] font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                  {updateConfig.isPending ? "保存中…" : "保存配置"}
+                </button>
+                {configOf(selectedMember)?.customized && (
+                  <button type="button" disabled={resetConfig.isPending} aria-label="恢复默认配置"
+                    onClick={() => resetConfig.mutate(selectedMember, { onSuccess: () => setSheet("member") })}
+                    className="mt-2 h-11 w-full rounded-full bg-[var(--surface-3)] font-medium disabled:opacity-50">恢复默认配置</button>
+                )}
+              </form>
+            )}
+
             {sheet === "menu" && !confirmClear && (
               <>
                 <h2 className="pr-10 text-lg font-bold">群聊操作</h2>
@@ -1635,8 +1891,26 @@ export function App() {
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("login")}>
                     登录接入（已标记 {loggedCount}/5）
                   </button>
-                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("board")}>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setSheet(null); setView("board"); }}>
                     任务看板（进行中 {stats.openTasks} · 已完成 {stats.doneTasks}）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setSheet(null); setView("workflow"); }}>
+                    工作流视图（目标→方案→实现→审查→验收）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setSheet(null); setView("trace"); }}>
+                    运行轨迹（{traces.length} 条）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setSheet(null); setView("overview"); }}>
+                    数据概览（完成率 {stats.completionRate}%）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setTemplateTopic(goal); setSheet("templates"); }}>
+                    任务模板库（一键拆卡）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setTermMax(latest?.maxRounds ?? 6); setTermRounds(latest?.discussionRounds ?? 1); setSheet("termination"); }}>
+                    终止条件（最多 {latest?.maxRounds ?? 6} 条 · 讨论 {latest?.discussionRounds ?? 1} 轮）
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("export")}>
+                    导出 / 导入（JSON + Markdown 报告）
                   </button>
                   <button
                     type="button"
@@ -1705,6 +1979,264 @@ export function App() {
             )}
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+function Bar({ value, max, tone = "var(--accent)" }: { value: number; max: number; tone?: string }) {
+  return (
+    <span className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-3)]" aria-hidden>
+      <span className="block h-full rounded-full transition-all" style={{ width: `${max > 0 ? Math.min(100, (value / max) * 100) : 0}%`, background: tone }} />
+    </span>
+  );
+}
+
+function WorkbenchPanel(props: {
+  view: View; goal: string; messages: Msg[]; stats: State["stats"];
+  traces: State["traces"]; traceFilter: string; setTraceFilter: (v: string) => void;
+  presenceOf: (id: string) => Presence; roleOf: (id: string) => string;
+  loggedCount: number; hasMore: boolean;
+  onJump: (id: number) => void; onGoal: () => void; onTemplates: () => void;
+  onTask: () => void; onLogin: () => void; onSummary: () => void; summaryBusy: boolean;
+  onMember: (id: string) => void;
+}) {
+  const { stats, messages } = props;
+  const tasks = messages.filter((m) => m.kind === "task");
+  const steps = [
+    { key: "goal", label: "目标", match: null as string[] | null },
+    { key: "plan", label: "方案", match: ["方案", "设计", "定问题", "对照", "提纲"] },
+    { key: "build", label: "实现", match: ["实现", "界面", "搜集", "建模", "初稿"] },
+    { key: "review", label: "审查", match: ["审查", "核对"] },
+    { key: "accept", label: "验收", match: ["验收", "补齐", "成文", "润色", "体验验收"] },
+  ];
+  const nodeTask = (match: string[] | null) => {
+    if (!match) return undefined;
+    const hits = tasks.filter((t) => match.some((k) => (t.taskTitle ?? "").includes(`【${k}】`)));
+    return hits[hits.length - 1];
+  };
+  const stageTone = (stage: string | null | undefined) =>
+    stage === "已完成" ? "var(--success)" : stage === "审查中" ? "var(--warn)" : stage === "执行中" ? "var(--accent)" : "var(--faint)";
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4" role="region" aria-label={`${VIEWS.find((v) => v.id === props.view)?.label}视图`}>
+      {props.view === "workflow" && (
+        <>
+          <h2 className="text-[17px] font-bold">工作流</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">目标→方案→实现→审查→验收，点节点定位到群里的任务卡。手机上可左右滑。</p>
+          <div className="mt-4 overflow-x-auto pb-2" aria-label="工作流节点图，可横向滑动">
+            <div className="flex min-w-[640px] items-stretch gap-0">
+              {steps.map((step, i) => {
+                const task = nodeTask(step.match);
+                const assignee = task ? MEMBERS.find((m) => m.name === task.taskAssignee) : undefined;
+                const isGoal = step.key === "goal";
+                return (
+                  <div key={step.key} className="flex flex-1 items-stretch">
+                    <button type="button"
+                      aria-label={isGoal ? `目标节点：${props.goal || "还没定，点这里定目标"}` : task ? `${step.label}节点：${task.taskTitle}，${task.taskStage ?? ""}，点这里定位任务卡` : `${step.label}节点：暂无任务卡`}
+                      onClick={() => { if (isGoal) props.onGoal(); else if (task) props.onJump(task.id); else props.onTemplates(); }}
+                      className="w-full rounded-3xl bg-[var(--surface)] p-3.5 text-left shadow-sm ring-1 ring-[var(--border)]">
+                      <span className="flex items-center gap-1.5">
+                        <span aria-hidden className="h-2.5 w-2.5 rounded-full" style={{ background: isGoal ? (props.goal ? "var(--success)" : "var(--warn)") : stageTone(task?.taskStage) }} />
+                        <span className="font-bold">{step.label}</span>
+                      </span>
+                      <span className="mt-2 line-clamp-3 block min-h-10 text-[13px] leading-snug text-[var(--dim)]">
+                        {isGoal ? (props.goal || "还没定，点这里定目标自动拆卡") : task ? task.taskTitle : "暂无卡，点这里套模板拆卡"}
+                      </span>
+                      {assignee && task && (
+                        <span className="mt-2 flex items-center gap-1.5 text-[12.5px] text-[var(--faint)]">
+                          <Avatar id={assignee.id} size={20} presence={props.presenceOf(assignee.id)} />
+                          {assignee.name} · {task.taskStage ?? ""}
+                        </span>
+                      )}
+                      {isGoal && <span className="mt-2 block text-[12.5px] text-[var(--faint)]">群主 Gao 拍板</span>}
+                    </button>
+                    {i < steps.length - 1 && <span aria-hidden className="flex w-6 shrink-0 items-center justify-center text-[var(--faint)]">→</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <h3 className="mt-5 font-semibold">全部任务节点（已加载 {tasks.length} 张{props.hasMore ? "，更早的在群聊里加载" : ""}）</h3>
+          {tasks.length === 0 ? (
+            <div className="mt-3 rounded-3xl bg-[var(--surface)] p-5 text-center ring-1 ring-[var(--border)]">
+              <p className="font-semibold">还没有任务节点</p>
+              <p className="mt-1 text-sm text-[var(--dim)]">定个目标自动拆卡，或套一个模板，节点就会出现在这里。</p>
+              <div className="mt-4 flex justify-center gap-2">
+                <button type="button" onClick={props.onGoal} className="rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--on-accent)]">定目标拆卡</button>
+                <button type="button" onClick={props.onTemplates} className="rounded-full bg-[var(--surface-3)] px-5 py-2.5 font-semibold">套模板</button>
+              </div>
+            </div>
+          ) : (
+            <ul className="mt-3 flex flex-col gap-2">
+              {[...tasks].reverse().map((t) => {
+                const assignee = MEMBERS.find((m) => m.name === t.taskAssignee);
+                return (
+                  <li key={t.id}>
+                    <button type="button" aria-label={`定位任务卡：${t.taskTitle ?? ""}`} onClick={() => props.onJump(t.id)}
+                      className="flex w-full items-center gap-3 rounded-2xl bg-[var(--surface)] px-4 py-3 text-left shadow-sm ring-1 ring-[var(--border)]">
+                      <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: stageTone(t.taskStage) }} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{t.taskTitle}</span>
+                        <span className="block text-[12.5px] text-[var(--faint)]">{t.taskAssignee} · {t.taskPriority}优先级 · {dayLabel(t.createdAt)} {fmtTime(t.createdAt)}</span>
+                      </span>
+                      {assignee && <Avatar id={assignee.id} size={28} presence={props.presenceOf(assignee.id)} />}
+                      <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[12px] font-semibold">{t.taskStage ?? t.taskStatus}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
+      )}
+
+      {props.view === "board" && (
+        <>
+          <h2 className="text-[17px] font-bold">任务看板</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">共 {stats.tasks} 张 · 进行中 {stats.openTasks} · 已完成 {stats.doneTasks} · 完成率 {stats.completionRate}%{props.hasMore ? "（卡片只显示已加载的）" : ""}</p>
+          <div className="mt-4 overflow-x-auto pb-2" aria-label="看板列，可横向滑动">
+            <div className="flex min-w-[620px] gap-3">
+              {STAGES.map((stage) => {
+                const col = tasks.filter((t) => (t.taskStage ?? "执行中") === stage);
+                const count = stats.byStage.find((r) => r.stage === stage)?.count ?? col.length;
+                return (
+                  <section key={stage} aria-label={`${stage}列，共 ${count} 张`} className="w-[148px] shrink-0 rounded-3xl bg-[var(--surface-2)] p-2.5">
+                    <h3 className="flex items-center gap-1.5 px-1.5 py-1 text-sm font-bold">
+                      <span aria-hidden className="h-2 w-2 rounded-full" style={{ background: stageTone(stage) }} />{stage}
+                      <span className="ml-auto text-[var(--faint)]">{count}</span>
+                    </h3>
+                    <div className="flex flex-col gap-2">
+                      {col.length === 0 && <p className="px-1.5 py-3 text-[12.5px] text-[var(--faint)]">暂无</p>}
+                      {[...col].reverse().map((t) => (
+                        <button key={t.id} type="button" aria-label={`定位任务卡：${t.taskTitle ?? ""}`} onClick={() => props.onJump(t.id)}
+                          className="rounded-2xl bg-[var(--surface)] p-3 text-left shadow-sm ring-1 ring-[var(--border)]">
+                          <span className="line-clamp-3 text-[13.5px] leading-snug font-semibold">{t.taskTitle}</span>
+                          <span className="mt-1.5 block text-[12px] text-[var(--faint)]">{t.taskAssignee} · {t.taskPriority}优先级</span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          </div>
+          <div className="mt-4 flex gap-2">
+            <button type="button" disabled={props.summaryBusy} onClick={props.onSummary} className="h-12 flex-1 rounded-full bg-[var(--accent)] font-semibold text-[var(--on-accent)] disabled:opacity-50">{props.summaryBusy ? "秘书汇总中…" : "让秘书汇总进度"}</button>
+            <button type="button" onClick={props.onTask} className="h-12 flex-1 rounded-full bg-[var(--surface)] font-semibold shadow-sm ring-1 ring-[var(--border)]">发任务卡</button>
+          </div>
+        </>
+      )}
+
+      {props.view === "trace" && (
+        <>
+          <h2 className="text-[17px] font-bold">运行轨迹</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">每次调度决策、派卡、交接、送审、完成都记一条。点带任务的轨迹可定位。</p>
+          <div className="mt-3 flex flex-wrap gap-1.5" aria-label="按成员筛选轨迹">
+            <button type="button" aria-label="轨迹筛选：全部成员" aria-pressed={props.traceFilter === "all"} onClick={() => props.setTraceFilter("all")}
+              className={`rounded-full px-3.5 py-1.5 text-sm font-medium ${props.traceFilter === "all" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] ring-1 ring-[var(--border)]"}`}>全部</button>
+            {MEMBERS.filter((m) => m.id !== "gao").map((m) => (
+              <button key={m.id} type="button" aria-label={`轨迹筛选：${m.name}`} aria-pressed={props.traceFilter === m.id} onClick={() => props.setTraceFilter(m.id)}
+                className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium ${props.traceFilter === m.id ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] ring-1 ring-[var(--border)]"}`}>
+                <Avatar id={m.id} size={18} showDot={false} />{m.name}
+              </button>
+            ))}
+          </div>
+          {(() => {
+            const list = [...props.traces].reverse().filter((t) => props.traceFilter === "all" || t.memberId === props.traceFilter);
+            if (!list.length) return <p className="py-12 text-center text-sm text-[var(--faint)]">这个筛选下还没有轨迹，派一张卡或发条消息就会记上。</p>;
+            return (
+              <ol className="relative mt-4 ml-3 flex flex-col gap-1 border-l-2 border-[var(--border)] pl-5">
+                {list.map((t) => (
+                  <li key={t.id} className="relative py-1.5">
+                    <span aria-hidden className="absolute top-3.5 -left-[27px] h-3 w-3 rounded-full ring-4 ring-[var(--bg)]" style={{ background: t.kind === "complete" ? "var(--success)" : t.kind === "review" ? "var(--warn)" : t.kind === "handoff" ? "#9b72cb" : "var(--accent)" }} />
+                    <button type="button" disabled={!t.messageId} aria-label={t.messageId ? `定位轨迹对应任务：${t.title}` : `轨迹：${t.title}`}
+                      onClick={() => t.messageId && props.onJump(t.messageId)} className="w-full text-left disabled:cursor-default">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11.5px] font-semibold text-[var(--accent)]">{TRACE_LABEL[t.kind] ?? t.kind}</span>
+                        <span className="text-[12px] text-[var(--faint)]">{dayLabel(t.createdAt)} {fmtTime(t.createdAt)} · {memberOf(t.memberId)?.name ?? "系统"}</span>
+                      </span>
+                      <span className="mt-1 block text-[15px] leading-snug font-medium break-words">{t.title}</span>
+                      {t.detail && <span className="mt-0.5 block text-[13px] leading-snug break-words text-[var(--dim)]">{t.detail}</span>}
+                    </button>
+                  </li>
+                ))}
+              </ol>
+            );
+          })()}
+        </>
+      )}
+
+      {props.view === "overview" && (
+        <>
+          <h2 className="text-[17px] font-bold">数据概览</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">{props.goal ? `当前目标：${props.goal}` : "还没定当前目标"}</p>
+          <div className="mt-4 grid grid-cols-3 gap-2">
+            <div className="rounded-3xl bg-[var(--surface)] p-4 text-center shadow-sm ring-1 ring-[var(--border)]">
+              <p className="text-[26px] leading-none font-bold text-[var(--accent)]">{stats.completionRate}%</p>
+              <p className="mt-1.5 text-[12.5px] text-[var(--faint)]">任务完成率</p>
+            </div>
+            <div className="rounded-3xl bg-[var(--surface)] p-4 text-center shadow-sm ring-1 ring-[var(--border)]">
+              <p className="text-[26px] leading-none font-bold">{stats.openTasks}</p>
+              <p className="mt-1.5 text-[12.5px] text-[var(--faint)]">进行中任务</p>
+            </div>
+            <div className="rounded-3xl bg-[var(--surface)] p-4 text-center shadow-sm ring-1 ring-[var(--border)]">
+              <p className="text-[26px] leading-none font-bold">{stats.messages}</p>
+              <p className="mt-1.5 text-[12.5px] text-[var(--faint)]">群聊消息</p>
+            </div>
+          </div>
+          <div className="mt-3 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]">
+            <p className="flex items-baseline justify-between"><span className="font-semibold">完成进度</span><span className="text-sm text-[var(--faint)]">完成 {stats.doneTasks} / 共 {stats.tasks} 张</span></p>
+            <div className="mt-2.5 flex"><Bar value={stats.doneTasks} max={Math.max(1, stats.tasks)} tone="var(--success)" /></div>
+            <p className="mt-3 text-[13.5px] leading-relaxed text-[var(--dim)]">
+              任务平均已存在 {stats.avgTaskAgeHours < 1 ? "不到 1" : stats.avgTaskAgeHours} 小时，进行中的平均停留 {stats.openAvgAgeHours < 1 ? "不到 1" : stats.openAvgAgeHours} 小时。
+              {stats.openTasks > 0 && stats.openAvgAgeHours >= 24 ? "有卡停留超过一天，建议送审、交接或让秘书汇总催办。" : ""}
+            </p>
+          </div>
+
+          <h3 className="mt-5 font-semibold">各阶段任务</h3>
+          <ul className="mt-2.5 flex flex-col gap-2.5 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]">
+            {stats.byStage.map((row) => (
+              <li key={row.stage} className="flex items-center gap-3">
+                <span className="w-14 shrink-0 text-sm font-medium">{row.stage}</span>
+                <Bar value={row.count} max={Math.max(1, ...stats.byStage.map((r) => r.count))} tone={stageTone(row.stage)} />
+                <span className="w-8 shrink-0 text-right text-sm text-[var(--faint)]">{row.count}</span>
+              </li>
+            ))}
+          </ul>
+
+          <h3 className="mt-5 font-semibold">成员任务量（点成员看配置）</h3>
+          <ul className="mt-2.5 flex flex-col gap-1 rounded-3xl bg-[var(--surface)] p-2 shadow-sm ring-1 ring-[var(--border)]">
+            {stats.byAssignee.map((row) => {
+              const member = MEMBERS.find((m) => m.name === row.name);
+              const max = Math.max(1, ...stats.byAssignee.map((r) => r.open + r.done));
+              return (
+                <li key={row.name}>
+                  <button type="button" aria-label={`查看 ${row.name} 的成员卡片`} onClick={() => member && props.onMember(member.id)}
+                    className="flex w-full items-center gap-3 rounded-2xl px-2.5 py-2 text-left">
+                    {member && <Avatar id={member.id} size={32} presence={props.presenceOf(member.id)} />}
+                    <span className="w-24 shrink-0">
+                      <span className="block truncate text-sm font-semibold">{row.name}</span>
+                      <span className="block truncate text-[11.5px] text-[var(--faint)]">{member ? props.roleOf(member.id) : ""}</span>
+                    </span>
+                    <Bar value={row.open + row.done} max={max} />
+                    <span className="shrink-0 text-[12.5px] text-[var(--faint)]">进行 {row.open} · 完成 {row.done}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="mt-3 flex items-center gap-3 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]">
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">成员登录接入 {props.loggedCount}/5</p>
+              <div className="mt-2 flex"><Bar value={props.loggedCount} max={5} /></div>
+              <p className="mt-1.5 text-[12.5px] text-[var(--faint)]">秘书已接入；其余成员标记官方登录后待秘书确认真接入</p>
+            </div>
+            <button type="button" onClick={props.onLogin} className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)]">去登录</button>
+          </div>
+        </>
       )}
     </div>
   );
@@ -1869,6 +2401,7 @@ const MessageRow = memo(function MessageRow({
   onReview,
   onHandoff,
   onMember,
+  roleLabel,
 }: {
   msg: Msg;
   grouped: boolean;
@@ -1881,6 +2414,7 @@ const MessageRow = memo(function MessageRow({
   onReview: (messageId: number) => void;
   onHandoff: (messageId: number) => void;
   onMember: (memberId: string) => void;
+  roleLabel?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const copy = async (text: string) => {
@@ -2109,7 +2643,7 @@ const MessageRow = memo(function MessageRow({
           <p className="flex items-center gap-2 text-[13.5px] text-[var(--faint)]">
             <span>
               {m?.name ?? msg.senderId}
-              {m ? ` · ${m.role}` : ""}　{fmtTime(msg.createdAt)}
+              {m ? ` · ${roleLabel ?? m.role}` : ""}　{fmtTime(msg.createdAt)}
             </span>
             <button
               type="button"

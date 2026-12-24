@@ -26,6 +26,39 @@ export const settings = sqliteTable("settings", {
     .notNull()
     .default("secretary"),
   roundRobinIndex: integer("round_robin_index").notNull().default(0),
+  // Termination conditions (AutoGen-style): cap agent replies per send and
+  // how many bounded rounds a full discussion runs.
+  maxRounds: integer("max_rounds").notNull().default(6),
+  discussionRounds: integer("discussion_rounds").notNull().default(1),
+});
+
+// User-editable member persona (CrewAI role/goal + speaking style). Absent row
+// means the built-in default in actions.ts MEMBERS.
+export const memberConfigs = sqliteTable("member_configs", {
+  memberId: text("member_id").primaryKey(),
+  role: text("role").notNull(),
+  goal: text("goal").notNull(),
+  skills: text("skills").notNull(),
+  style: text("style").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Run trace / timeline (LangGraph-style): every dispatch decision, card,
+// handoff, review and completion leaves one row.
+export const traces = sqliteTable("traces", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", {
+    enum: ["dispatch", "decision", "handoff", "review", "complete", "advance", "goal", "template", "config", "system", "import", "summary"],
+  }).notNull(),
+  memberId: text("member_id").notNull().default("system"),
+  title: text("title").notNull(),
+  detail: text("detail").notNull().default(""),
+  messageId: integer("message_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
 });
 
 // Login-connection state per AI member. Never stores passwords, codes, or API

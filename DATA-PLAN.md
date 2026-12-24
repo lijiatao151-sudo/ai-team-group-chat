@@ -34,3 +34,13 @@ Optimization round (2026-12-24): full-history search (searchMessages), task boar
 stats by stage/assignee, and secretary progress summary (requestSummary) all
 derive from the artifact's own messages/tasks tables; no new external source.
 Members other than Muse 秘书pp remain role-played replies, not direct logins.
+
+Workbench round (2026-12-24): workflow node view, run traces, editable member
+configs, one-click templates, termination conditions, JSON/Markdown
+export-import and overview stats all derive from the artifact's own tables
+(messages/settings/connections + new member_configs/traces). Design patterns
+only (AutoGen Studio/LangGraph Studio/CrewAI/MetaGPT), no code copied, no new
+external source. Differentiation: phone-first Chinese chat workbench with
+chat/workflow/board/trace/overview views, one-click template split instead of
+hand-built canvas, login panel + review gate + handoff chain. Members other
+than Muse 秘书pp still reply in role, not direct account connections.
