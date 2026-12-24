@@ -29,6 +29,13 @@
       "when": 1798099348635,
       "tag": "0004_chat_optimization_indexes_and_seed_flag",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798099800316,
+      "tag": "0005_dispatch_mode_and_task_sop_fields",
+      "breakpoints": true
     }
   ]
 }

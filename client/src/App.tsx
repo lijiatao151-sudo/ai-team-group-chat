@@ -16,7 +16,9 @@ type Msg = State["messages"][number];
 type Conn = State["connections"][number];
 type ConnStatus = Conn["status"];
 type Filter = "all" | "tasks" | "open" | "done";
-type Sheet = null | "members" | "task" | "menu" | "goal" | "login";
+type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff";
+type DispatchMode = State["dispatchMode"];
+type Priority = Msg["taskPriority"];
 type Presence = "online" | "pending" | "offline";
 
 type Pending = {
@@ -28,13 +30,13 @@ type Pending = {
 };
 
 const MEMBERS = [
-  { id: "gao", name: "Gao", role: "群主", glyph: "G", bg: "linear-gradient(135deg,#3a3f4a,#14161c)", fg: "#fff" },
-  { id: "muse", name: "Muse 秘书pp", role: "调度秘书", glyph: "🐱", bg: "#f3e9dc", fg: "#7a5c3e" },
-  { id: "antigravity", name: "Antigravity", role: "界面与体验", glyph: "▲", bg: "linear-gradient(135deg,#4285f4,#9b72cb,#d96570)", fg: "#fff" },
-  { id: "deepseek", name: "DeepSeek", role: "审查席", glyph: "🐳", bg: "#e8eefc", fg: "#4d6bfe" },
-  { id: "codex", name: "Codex", role: "工程师", glyph: ">_", bg: "#111", fg: "#fff" },
-  { id: "claude", name: "Claude", role: "架构与文案", glyph: "✳", bg: "#d97757", fg: "#fff" },
-  { id: "trae", name: "Trae CN", role: "全栈助手", glyph: ">", bg: "#0c2b1e", fg: "#32f08c" },
+  { id: "gao", name: "Gao", role: "群主", glyph: "G", bg: "linear-gradient(135deg,#3a3f4a,#14161c)", fg: "#fff", goal: "定目标、拍板验收", skills: "决策、验收、提需求" },
+  { id: "muse", name: "Muse 秘书pp", role: "调度秘书", glyph: "🐱", bg: "#f3e9dc", fg: "#7a5c3e", goal: "拆解目标、调度成员、汇总进度", skills: "任务拆分、排期、汇总汇报、跟进催办" },
+  { id: "antigravity", name: "Antigravity", role: "界面与体验", glyph: "▲", bg: "linear-gradient(135deg,#4285f4,#9b72cb,#d96570)", fg: "#fff", goal: "让界面好看好用、验收体验细节", skills: "UI 设计、交互体验、视觉还原、可用性检查" },
+  { id: "deepseek", name: "DeepSeek", role: "审查席", glyph: "🐳", bg: "#e8eefc", fg: "#4d6bfe", goal: "挑出逻辑漏洞和风险，把住质量关", skills: "代码审查、方案评审、风险分析、找边界情况" },
+  { id: "codex", name: "Codex", role: "工程师", glyph: ">_", bg: "#111", fg: "#fff", goal: "把方案落地成能跑的代码", skills: "写代码、修 bug、跑测试、工程实现" },
+  { id: "claude", name: "Claude", role: "架构与文案", glyph: "✳", bg: "#d97757", fg: "#fff", goal: "理清结构、写清方案和文案", skills: "架构设计、方案撰写、文档、长文表达" },
+  { id: "trae", name: "Trae CN", role: "全栈助手", glyph: ">", bg: "#0c2b1e", fg: "#32f08c", goal: "快速补齐前后端、跑通最小版本", skills: "全栈开发、快速原型、联调、补细节" },
 ] as const;
 
 const memberOf = (id: string) => MEMBERS.find((m) => m.id === id);
@@ -69,6 +71,18 @@ const STATUS_LABEL: Record<ConnStatus, string> = {
   logged_in: "已标记登录 · 待确认",
   no_account: "无此账号",
 };
+
+const MODES: { id: DispatchMode; label: string; desc: string }[] = [
+  { id: "secretary", label: "秘书调度", desc: "没 @ 任何人时，Muse 秘书pp 回复并调度（默认）" },
+  { id: "round_robin", label: "轮流发言", desc: "没 @ 任何人时，成员按顺序轮流回复，一人一条" },
+  { id: "discussion", label: "全员讨论", desc: "没 @ 任何人时，全员依次发言，秘书最后汇总（轮次有上限）" },
+];
+const MODE_LABEL: Record<DispatchMode, string> = {
+  secretary: "秘书调度",
+  round_robin: "轮流发言",
+  discussion: "全员讨论",
+};
+const STAGES = ["待执行", "执行中", "审查中", "已完成"] as const;
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "全部" },
@@ -162,7 +176,7 @@ async function copyText(text: string) {
   }
 }
 
-function responderLabel(text: string) {
+function responderLabel(text: string, mode: DispatchMode = "secretary") {
   if (/@(全员|所有人|all)/i.test(text)) return "全员正在回复…";
   const lower = text.toLowerCase();
   const hit = MEMBERS.filter(
@@ -173,6 +187,8 @@ function responderLabel(text: string) {
         (m.id === "trae" && lower.includes("@trae"))),
   );
   if (hit.length) return `${hit.map((m) => m.name).join("、")} 正在回复…`;
+  if (mode === "discussion") return "全员讨论中，秘书最后汇总…";
+  if (mode === "round_robin") return "轮到下一位成员回复…";
   return "Muse 秘书pp 正在回复…";
 }
 
@@ -198,6 +214,10 @@ export function App() {
   const [taskTitle, setTaskTitle] = useState("");
   const [taskDetail, setTaskDetail] = useState("");
   const [taskAssignee, setTaskAssignee] = useState<string>("codex");
+  const [taskExpected, setTaskExpected] = useState("");
+  const [taskPriority, setTaskPriority] = useState<Priority>("中");
+  const [selectedMember, setSelectedMember] = useState<string>("muse");
+  const [handoffTaskId, setHandoffTaskId] = useState<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -221,6 +241,7 @@ export function App() {
     return [...byId.values()].sort((a, b) => a.id - b.id);
   }, [pages]);
   const goal = latest?.goal ?? "";
+  const dispatchMode: DispatchMode = latest?.dispatchMode ?? "secretary";
   const connections = latest?.connections ?? [];
   const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0 };
   const connOf = useCallback(
@@ -287,8 +308,13 @@ export function App() {
   });
 
   const dispatch = useMutation({
-    mutationFn: (vars: { title: string; assigneeId: string; detail: string }) =>
-      api.dispatchTask(vars),
+    mutationFn: (vars: {
+      title: string;
+      assigneeId: string;
+      detail: string;
+      expectedOutput: string;
+      priority: Priority;
+    }) => api.dispatchTask(vars),
     onMutate: (vars) => {
       const key = addPending({
         kind: "task",
@@ -304,6 +330,8 @@ export function App() {
       apply(data);
       setTaskTitle("");
       setTaskDetail("");
+      setTaskExpected("");
+      setTaskPriority("中");
     },
     onError: (e, _vars, ctx) => {
       removePending(ctx?.key);
@@ -313,7 +341,10 @@ export function App() {
   });
 
   const taskAction = useMutation({
-    mutationFn: (v: { messageId: number; action: "report" | "complete" }) => api.taskAction(v),
+    mutationFn: (v: {
+      messageId: number;
+      action: "report" | "complete" | "advance" | "review";
+    }) => api.taskAction(v),
     onSuccess: apply,
     onError,
   });
@@ -326,6 +357,22 @@ export function App() {
     (messageId: number) => taskMutate({ messageId, action: "complete" }),
     [taskMutate],
   );
+  const onTaskAdvance = useCallback(
+    (messageId: number) => taskMutate({ messageId, action: "advance" }),
+    [taskMutate],
+  );
+  const onTaskReview = useCallback(
+    (messageId: number) => taskMutate({ messageId, action: "review" }),
+    [taskMutate],
+  );
+  const onMemberCard = useCallback((memberId: string) => {
+    setSelectedMember(memberId);
+    setSheetState("member");
+  }, []);
+  const onTaskHandoff = useCallback((messageId: number) => {
+    setHandoffTaskId(messageId);
+    setSheetState("handoff");
+  }, []);
 
   const setGoal = useMutation({
     mutationFn: (goalText: string) => api.setGoal({ goal: goalText }),
@@ -353,16 +400,41 @@ export function App() {
     onError,
   });
 
-  const busy = send.isPending || dispatch.isPending || taskAction.isPending || setGoal.isPending;
+  const setMode = useMutation({
+    mutationFn: (mode: DispatchMode) => api.setDispatchMode({ mode }),
+    onSuccess: (data) => {
+      apply(data);
+      setSheet(null);
+    },
+    onError,
+  });
+  const handoff = useMutation({
+    mutationFn: (v: { messageId: number; toMemberId: string }) => api.handoffTask(v),
+    onSuccess: (data) => {
+      apply(data);
+      setSheet(null);
+      setHandoffTaskId(null);
+    },
+    onError,
+  });
+
+  const busy =
+    send.isPending ||
+    dispatch.isPending ||
+    taskAction.isPending ||
+    setGoal.isPending ||
+    handoff.isPending;
   const typingLabel = send.isPending
-    ? responderLabel(send.variables ?? "")
+    ? responderLabel(send.variables ?? "", dispatchMode)
     : dispatch.isPending
       ? `${memberOf(dispatch.variables?.assigneeId ?? "")?.name ?? "成员"} 正在接单…`
       : taskAction.isPending
         ? "负责人正在回贴…"
         : setGoal.isPending
           ? "Muse 秘书pp 正在拆分目标…"
-          : "";
+          : handoff.isPending
+            ? "接收人正在接单…"
+            : "";
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
@@ -452,6 +524,9 @@ export function App() {
         msg.text,
         msg.taskTitle ?? "",
         msg.taskAssignee ?? "",
+        msg.taskExpectedOutput ?? "",
+        msg.taskPriority,
+        msg.taskStage ?? "",
         memberOf(msg.senderId)?.name ?? "",
       ]
         .join(" ")
@@ -552,11 +627,11 @@ export function App() {
           </button>
           <button
             type="button"
-            aria-label="打开登录接入"
-            onClick={() => setSheet("login")}
+            aria-label={`切换调度模式，当前${MODE_LABEL[dispatchMode]}`}
+            onClick={() => setSheet("mode")}
             className="shrink-0 rounded-full bg-[var(--surface)] px-3.5 py-2 text-[13.5px] font-medium shadow-sm ring-1 ring-[var(--border)]"
           >
-            登录 {loggedCount}/5
+            {MODE_LABEL[dispatchMode]}
           </button>
         </div>
 
@@ -732,6 +807,10 @@ export function App() {
                     busyTaskId={taskAction.isPending ? taskAction.variables?.messageId : undefined}
                     onReport={onTaskReport}
                     onComplete={onTaskComplete}
+                    onAdvance={onTaskAdvance}
+                    onReview={onTaskReview}
+                    onHandoff={onTaskHandoff}
+                    onMember={onMemberCard}
                   />
                 </div>
               );
@@ -874,8 +953,20 @@ export function App() {
                 <ul className="mt-2 divide-y divide-[var(--border)]">
                   {MEMBERS.map((m) => (
                     <li key={m.id} className="flex items-center gap-3 py-3">
-                      <Avatar id={m.id} size={44} presence={presenceOf(m.id)} />
-                      <div className="min-w-0 flex-1">
+                      <button
+                        type="button"
+                        aria-label={`查看 ${m.name} 的成员卡片`}
+                        onClick={() => onMemberCard(m.id)}
+                        className="shrink-0"
+                      >
+                        <Avatar id={m.id} size={44} presence={presenceOf(m.id)} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`查看 ${m.name} 资料`}
+                        onClick={() => onMemberCard(m.id)}
+                        className="min-w-0 flex-1 text-left"
+                      >
                         <p className="font-semibold">{m.name}</p>
                         <p className="text-sm text-[var(--faint)]">
                           {m.role} ·{" "}
@@ -885,7 +976,7 @@ export function App() {
                               ? "已接入"
                               : STATUS_LABEL[connOf(m.id)?.status ?? "not_started"]}
                         </p>
-                      </div>
+                      </button>
                       {LOGIN_INFO[m.id] && (connOf(m.id)?.status ?? "not_started") === "not_started" && (
                         <button
                           type="button"
@@ -925,6 +1016,8 @@ export function App() {
                     title: taskTitle.trim(),
                     assigneeId: taskAssignee,
                     detail: taskDetail.trim(),
+                    expectedOutput: taskExpected.trim(),
+                    priority: taskPriority,
                   });
                 }}
               >
@@ -977,9 +1070,41 @@ export function App() {
                   onChange={(e) => setTaskDetail(e.target.value)}
                   placeholder="背景、要求、做到什么程度算完…"
                   {...FIELDS.dispatchTask.detail}
-                  rows={3}
+                  rows={2}
                   className="mt-1.5 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-[16px] outline-none placeholder:text-[var(--faint)]"
                 />
+                <label className="mt-4 block text-sm font-medium" htmlFor="task-expected">
+                  预期产出（可不填）
+                </label>
+                <input
+                  id="task-expected"
+                  value={taskExpected}
+                  onChange={(e) => setTaskExpected(e.target.value)}
+                  placeholder="做到什么样算交差，比如：一页方案 + 验收清单"
+                  {...FIELDS.dispatchTask.expectedOutput}
+                  className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]"
+                />
+                <p className="mt-4 text-sm font-medium">优先级</p>
+                <div className="mt-2 flex gap-2">
+                  {(["高", "中", "低"] as Priority[]).map((pr) => (
+                    <button
+                      key={pr}
+                      type="button"
+                      aria-label={`优先级${pr}`}
+                      aria-pressed={taskPriority === pr}
+                      onClick={() => setTaskPriority(pr)}
+                      className={`flex-1 rounded-full py-2 text-sm font-semibold ${
+                        taskPriority === pr
+                          ? pr === "高"
+                            ? "bg-[var(--danger)] text-white"
+                            : "bg-[var(--accent)] text-[var(--on-accent)]"
+                          : "bg-[var(--surface-3)]"
+                      }`}
+                    >
+                      {pr}优先级
+                    </button>
+                  ))}
+                </div>
                 <button
                   type="submit"
                   disabled={dispatch.isPending || !taskTitle.trim()}
@@ -999,7 +1124,7 @@ export function App() {
               >
                 <h2 className="pr-10 text-lg font-bold">当前目标</h2>
                 <p className="mt-1 text-sm text-[var(--dim)]">
-                  定下来之后，Muse 秘书pp 会拆分调度给成员，后面的派活也会围绕它。
+                  定下来之后，秘书会自动拆成方案→实现→审查→验收四张 SOP 任务卡分别派给成员，后面的派活也会围绕它。
                 </p>
                 <input
                   aria-label="当前目标内容"
@@ -1095,6 +1220,167 @@ export function App() {
               </>
             )}
 
+            {sheet === "mode" && (
+              <>
+                <h2 className="pr-10 text-lg font-bold">调度模式</h2>
+                <p className="mt-1 text-sm text-[var(--dim)]">
+                  决定没 @ 任何人时谁来回复。@成员、@全员报数不受影响。
+                </p>
+                <div className="mt-3 flex flex-col gap-2">
+                  {MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      aria-label={`调度模式：${m.label}`}
+                      aria-pressed={dispatchMode === m.id}
+                      disabled={setMode.isPending}
+                      onClick={() => setMode.mutate(m.id)}
+                      className={`rounded-2xl px-4 py-3.5 text-left ring-1 disabled:opacity-50 ${
+                        dispatchMode === m.id
+                          ? "bg-[var(--accent-soft)] ring-[var(--accent)]"
+                          : "bg-[var(--surface-2)] ring-[var(--border)]"
+                      }`}
+                    >
+                      <span className="flex items-center justify-between font-semibold">
+                        {m.label}
+                        {dispatchMode === m.id && (
+                          <span className="text-sm text-[var(--accent)]">当前</span>
+                        )}
+                      </span>
+                      <span className="mt-0.5 block text-sm text-[var(--dim)]">{m.desc}</span>
+                    </button>
+                  ))}
+                </div>
+                {error && (
+                  <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">
+                    {error}
+                  </p>
+                )}
+              </>
+            )}
+
+            {sheet === "member" &&
+              (() => {
+                const m = memberOf(selectedMember);
+                if (!m) return null;
+                const conn = connOf(m.id);
+                return (
+                  <>
+                    <div className="flex items-center gap-3 pr-10">
+                      <Avatar id={m.id} size={56} presence={presenceOf(m.id)} />
+                      <div className="min-w-0">
+                        <h2 className="text-lg font-bold">{m.name}</h2>
+                        <p className="text-sm text-[var(--faint)]">
+                          {m.role} ·{" "}
+                          {m.id === "gao"
+                            ? "群主"
+                            : m.id === "muse"
+                              ? "已接入"
+                              : STATUS_LABEL[conn?.status ?? "not_started"]}
+                        </p>
+                      </div>
+                    </div>
+                    <dl className="mt-4 flex flex-col gap-3 text-[15px] leading-relaxed">
+                      <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                        <dt className="text-[13px] font-semibold text-[var(--faint)]">目标</dt>
+                        <dd className="mt-0.5">{m.goal}</dd>
+                      </div>
+                      <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                        <dt className="text-[13px] font-semibold text-[var(--faint)]">擅长领域</dt>
+                        <dd className="mt-0.5">{m.skills}</dd>
+                      </div>
+                      {conn?.accountLabel && (
+                        <div className="rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                          <dt className="text-[13px] font-semibold text-[var(--faint)]">账号备注</dt>
+                          <dd className="mt-0.5 break-all">{conn.accountLabel}</dd>
+                        </div>
+                      )}
+                    </dl>
+                    {m.id !== "gao" && (
+                      <div className="mt-4 flex gap-2">
+                        <button
+                          type="button"
+                          aria-label={`点名 ${m.name}`}
+                          onClick={() => mention(m.name)}
+                          className="h-12 flex-1 rounded-full bg-[var(--surface-3)] font-semibold"
+                        >
+                          @他说话
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`派任务给 ${m.name}`}
+                          onClick={() => {
+                            setTaskAssignee(m.id);
+                            setSheet("task");
+                          }}
+                          className="h-12 flex-1 rounded-full bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                        >
+                          派任务给他
+                        </button>
+                        {LOGIN_INFO[m.id] && (conn?.status ?? "not_started") === "not_started" && (
+                          <button
+                            type="button"
+                            aria-label={`去登录 ${m.name}`}
+                            onClick={() => setSheet("login")}
+                            className="h-12 flex-1 rounded-full bg-[var(--surface-3)] font-semibold"
+                          >
+                            去登录
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+
+            {sheet === "handoff" &&
+              (() => {
+                const task = messages.find((msg) => msg.id === handoffTaskId);
+                return (
+                  <>
+                    <h2 className="pr-10 text-lg font-bold">交接任务</h2>
+                    <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                      {task
+                        ? `把【${task.taskTitle ?? ""}】从 ${task.taskAssignee ?? ""} 交给谁？交接会记在群里，接收人会接单回复。`
+                        : "这张任务卡找不到了，关掉面板再试。"}
+                    </p>
+                    {error && (
+                      <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">
+                        {error}
+                      </p>
+                    )}
+                    <ul className="mt-2 divide-y divide-[var(--border)]">
+                      {MEMBERS.filter(
+                        (m) => m.id !== "gao" && m.name !== task?.taskAssignee,
+                      ).map((m) => (
+                        <li key={m.id}>
+                          <button
+                            type="button"
+                            aria-label={`交接给 ${m.name}`}
+                            disabled={handoff.isPending || !task}
+                            onClick={() =>
+                              task && handoff.mutate({ messageId: task.id, toMemberId: m.id })
+                            }
+                            className="flex w-full items-center gap-3 py-3 text-left disabled:opacity-50"
+                          >
+                            <Avatar id={m.id} size={40} presence={presenceOf(m.id)} />
+                            <span className="min-w-0 flex-1">
+                              <span className="block font-semibold">{m.name}</span>
+                              <span className="block truncate text-sm text-[var(--faint)]">
+                                {m.role} · {m.skills}
+                              </span>
+                            </span>
+                            <span className="shrink-0 font-medium text-[var(--accent)]">
+                              {handoff.isPending ? "交接中…" : "交给他"}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                );
+              })()}
+
             {sheet === "menu" && !confirmClear && (
               <>
                 <h2 className="pr-10 text-lg font-bold">群聊操作</h2>
@@ -1108,6 +1394,9 @@ export function App() {
                     }}
                   >
                     设定当前目标
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("mode")}>
+                    调度模式（{MODE_LABEL[dispatchMode]}）
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("login")}>
                     登录接入（已标记 {loggedCount}/5）
@@ -1328,6 +1617,10 @@ const MessageRow = memo(function MessageRow({
   busyTaskId,
   onReport,
   onComplete,
+  onAdvance,
+  onReview,
+  onHandoff,
+  onMember,
 }: {
   msg: Msg;
   grouped: boolean;
@@ -1336,6 +1629,10 @@ const MessageRow = memo(function MessageRow({
   busyTaskId: number | undefined;
   onReport: (messageId: number) => void;
   onComplete: (messageId: number) => void;
+  onAdvance: (messageId: number) => void;
+  onReview: (messageId: number) => void;
+  onHandoff: (messageId: number) => void;
+  onMember: (memberId: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const copy = async (text: string) => {
@@ -1359,19 +1656,63 @@ const MessageRow = memo(function MessageRow({
     return (
       <div className="flex justify-end gap-2.5">
         <div className="w-[85%] max-w-md rounded-3xl rounded-br-lg bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--accent)]">
               任务卡
             </span>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
-                msg.taskStatus === "已完成"
+                msg.taskPriority === "高"
+                  ? "bg-[var(--danger)] text-white"
+                  : msg.taskPriority === "低"
+                    ? "bg-[var(--surface-3)] text-[var(--faint)]"
+                    : "bg-[var(--warn-soft)] text-[var(--warn)]"
+              }`}
+            >
+              {msg.taskPriority}优先级
+            </span>
+            <span
+              className={`ml-auto rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
+                msg.taskStage === "已完成" || msg.taskStatus === "已完成"
                   ? "bg-[var(--success-soft)] text-[var(--success)]"
                   : "bg-[var(--warn-soft)] text-[var(--warn)]"
               }`}
             >
-              {msg.taskStatus ?? "进行中"}
+              {msg.taskStage ?? msg.taskStatus ?? "进行中"}
             </span>
+          </div>
+          <div
+            className="mt-2.5 flex items-center gap-1"
+            aria-label={`阶段进度：${msg.taskStage ?? "执行中"}`}
+          >
+            {STAGES.map((stage, i) => {
+              const current = STAGES.indexOf(msg.taskStage ?? "执行中");
+              return (
+                <span key={stage} className="flex flex-1 items-center gap-1 last:flex-none">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      i <= current ? "bg-[var(--accent)]" : "bg-[var(--surface-3)]"
+                    }`}
+                  />
+                  <span
+                    className={`text-[11px] whitespace-nowrap ${
+                      i === current
+                        ? "font-semibold text-[var(--accent)]"
+                        : "text-[var(--faint)]"
+                    }`}
+                  >
+                    {stage}
+                  </span>
+                  {i < STAGES.length - 1 && (
+                    <span
+                      className={`h-px min-w-2 flex-1 ${
+                        i < current ? "bg-[var(--accent)]" : "bg-[var(--surface-3)]"
+                      }`}
+                    />
+                  )}
+                </span>
+              );
+            })}
           </div>
           <p className="mt-2.5 text-[17px] leading-snug font-bold break-words">{msg.taskTitle}</p>
           {msg.text && (
@@ -1379,39 +1720,92 @@ const MessageRow = memo(function MessageRow({
               {msg.text}
             </p>
           )}
+          {msg.taskExpectedOutput && (
+            <p className="mt-2 rounded-xl bg-[var(--surface-2)] px-3 py-2 text-[13.5px] leading-relaxed break-words">
+              <span className="font-semibold text-[var(--accent)]">预期产出</span>{" "}
+              {msg.taskExpectedOutput}
+            </p>
+          )}
           <p className="mt-3 flex items-center gap-1.5 text-[13.5px] text-[var(--faint)]">
             派给
-            {assignee && <Avatar id={assignee.id} size={20} showDot={false} />}
-            <span className="font-medium text-[var(--text)]">{msg.taskAssignee}</span>·{" "}
+            {assignee ? (
+              <button
+                type="button"
+                aria-label={`查看 ${assignee.name} 的成员卡片`}
+                onClick={() => onMember(assignee.id)}
+                className="flex items-center gap-1.5"
+              >
+                <Avatar id={assignee.id} size={20} showDot={false} />
+                <span className="font-medium text-[var(--text)]">{msg.taskAssignee}</span>
+              </button>
+            ) : (
+              <span className="font-medium text-[var(--text)]">{msg.taskAssignee}</span>
+            )}
+            ·{" "}
             {fmtTime(msg.createdAt)}
             <button
               type="button"
               aria-label={`复制任务卡：${msg.taskTitle ?? ""}`}
-              onClick={() => copy(`【任务卡】${msg.taskTitle ?? ""}${msg.text ? `\n${msg.text}` : ""}\n派给：${msg.taskAssignee ?? ""}`)}
+              onClick={() => copy(`【任务卡】${msg.taskTitle ?? ""}（${msg.taskPriority}优先级 · ${msg.taskStage ?? ""}）${msg.text ? `\n${msg.text}` : ""}${msg.taskExpectedOutput ? `\n预期产出：${msg.taskExpectedOutput}` : ""}\n派给：${msg.taskAssignee ?? ""}`)}
               className="ml-auto text-[12.5px] font-medium text-[var(--faint)]"
             >
               {copied ? "已复制" : "复制"}
             </button>
           </p>
           {msg.taskStatus !== "已完成" && (
-            <div className="mt-3 flex gap-2">
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`推进任务阶段：${msg.taskTitle ?? ""}`}
+                onClick={() => onAdvance(msg.id)}
+                className="min-w-[30%] flex-1 rounded-full bg-[var(--accent)] py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+              >
+                {thisBusy
+                  ? "处理中…"
+                  : msg.taskStage === "待执行"
+                    ? "开始执行"
+                    : msg.taskStage === "审查中"
+                      ? "审批通过·完成"
+                      : "推进到审查"}
+              </button>
               <button
                 type="button"
                 disabled={busy}
                 aria-label={`让负责人汇报任务进度：${msg.taskTitle ?? ""}`}
                 onClick={() => onReport(msg.id)}
-                className="flex-1 rounded-full bg-[var(--surface-3)] py-2 text-sm font-medium disabled:opacity-50"
+                className="min-w-[30%] flex-1 rounded-full bg-[var(--surface-3)] py-2 text-sm font-medium disabled:opacity-50"
               >
-                {thisBusy ? "回贴中…" : "让他汇报进度"}
+                汇报进度
+              </button>
+              {msg.taskStage !== "审查中" && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`送审任务到审查席：${msg.taskTitle ?? ""}`}
+                  onClick={() => onReview(msg.id)}
+                  className="min-w-[30%] flex-1 rounded-full bg-[var(--surface-3)] py-2 text-sm font-medium disabled:opacity-50"
+                >
+                  送审
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`交接任务：${msg.taskTitle ?? ""}`}
+                onClick={() => onHandoff(msg.id)}
+                className="min-w-[30%] flex-1 rounded-full bg-[var(--surface-3)] py-2 text-sm font-medium disabled:opacity-50"
+              >
+                交接
               </button>
               <button
                 type="button"
                 disabled={busy}
                 aria-label={`标记任务完成：${msg.taskTitle ?? ""}`}
                 onClick={() => onComplete(msg.id)}
-                className="flex-1 rounded-full bg-[var(--accent)] py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                className="min-w-[30%] flex-1 rounded-full bg-[var(--surface-3)] py-2 text-sm font-medium disabled:opacity-50"
               >
-                标记完成
+                {msg.taskStage === "审查中" ? "确认完成" : "标记完成"}
               </button>
             </div>
           )}
@@ -1453,7 +1847,14 @@ const MessageRow = memo(function MessageRow({
       {grouped ? (
         <span className="w-10 shrink-0" aria-hidden />
       ) : (
-        <Avatar id={msg.senderId} size={40} presence={presence} />
+        <button
+          type="button"
+          aria-label={`查看 ${m?.name ?? "成员"} 的成员卡片`}
+          onClick={() => onMember(msg.senderId)}
+          className="shrink-0 self-start"
+        >
+          <Avatar id={msg.senderId} size={40} presence={presence} />
+        </button>
       )}
       <div className="min-w-0 max-w-[82%]">
         {!grouped && (

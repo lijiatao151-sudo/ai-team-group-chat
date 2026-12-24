@@ -14,3 +14,18 @@ web search; URLs copied verbatim from search results):
 - Codex: https://openai.com/codex
 - Claude: https://claude.ai/login
 - Trae CN: https://www.trae.cn
+
+Design patterns borrowed from similar open-source multi-agent projects
+(researched 2026-12-24; patterns only, no code copied):
+
+- AutoGen GroupChat (microsoft/autogen): speaker-selection strategies and
+  bounded rounds -> dispatch modes (secretary / round-robin / discussion
+  with secretary summary).
+- CrewAI (crewAIInc/crewAI): agent role/goal/backstory and task
+  expected_output -> member cards (goal/skills), task expected output and
+  priority.
+- MetaGPT / ChatDev (FoundationAgents/MetaGPT, OpenBMB/ChatDev): SOP
+  pipeline -> task stages and goal auto-split into 方案/实现/审查/验收 cards.
+- LangGraph (langchain-ai/langgraph): state machine, handoffs and
+  human-in-the-loop approval -> task handoff with recorded chain, review
+  gate before completion.

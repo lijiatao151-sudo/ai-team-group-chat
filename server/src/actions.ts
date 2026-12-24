@@ -3,14 +3,60 @@ import { desc, eq, lt, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 export const MEMBERS = [
-  { id: "gao", name: "Gao", role: "群主" },
-  { id: "muse", name: "Muse 秘书pp", role: "调度秘书" },
-  { id: "antigravity", name: "Antigravity", role: "界面与体验" },
-  { id: "deepseek", name: "DeepSeek", role: "审查席" },
-  { id: "codex", name: "Codex", role: "工程师" },
-  { id: "claude", name: "Claude", role: "架构与文案" },
-  { id: "trae", name: "Trae CN", role: "全栈助手" },
+  { id: "gao", name: "Gao", role: "群主", goal: "定目标、拍板验收", skills: "决策、验收、提需求" },
+  {
+    id: "muse",
+    name: "Muse 秘书pp",
+    role: "调度秘书",
+    goal: "拆解目标、调度成员、汇总进度",
+    skills: "任务拆分、排期、汇总汇报、跟进催办",
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    role: "界面与体验",
+    goal: "让界面好看好用、验收体验细节",
+    skills: "UI 设计、交互体验、视觉还原、可用性检查",
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    role: "审查席",
+    goal: "挑出逻辑漏洞和风险，把住质量关",
+    skills: "代码审查、方案评审、风险分析、找边界情况",
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    role: "工程师",
+    goal: "把方案落地成能跑的代码",
+    skills: "写代码、修 bug、跑测试、工程实现",
+  },
+  {
+    id: "claude",
+    name: "Claude",
+    role: "架构与文案",
+    goal: "理清结构、写清方案和文案",
+    skills: "架构设计、方案撰写、文档、长文表达",
+  },
+  {
+    id: "trae",
+    name: "Trae CN",
+    role: "全栈助手",
+    goal: "快速补齐前后端、跑通最小版本",
+    skills: "全栈开发、快速原型、联调、补细节",
+  },
 ] as const;
+
+export const DISPATCH_MODES = ["secretary", "round_robin", "discussion"] as const;
+export type DispatchMode = (typeof DISPATCH_MODES)[number];
+export const MODE_LABEL: Record<DispatchMode, string> = {
+  secretary: "秘书调度",
+  round_robin: "轮流发言",
+  discussion: "全员讨论",
+};
+export const TASK_STAGES = ["待执行", "执行中", "审查中", "已完成"] as const;
+export type TaskStage = (typeof TASK_STAGES)[number];
 
 const AGENTS = MEMBERS.filter((m) => m.id !== "gao");
 // Members the user signs in with their own accounts. Muse 秘书pp is Muse
@@ -27,6 +73,9 @@ const messageSchema = z.object({
   taskTitle: z.string().nullable(),
   taskAssignee: z.string().nullable(),
   taskStatus: z.enum(["进行中", "已完成"]).nullable(),
+  taskExpectedOutput: z.string().nullable(),
+  taskPriority: z.enum(["高", "中", "低"]),
+  taskStage: z.enum(TASK_STAGES).nullable(),
   createdAt: z.string(),
 });
 
@@ -40,6 +89,7 @@ const connectionSchema = z.object({
 const stateResponse = z.object({
   messages: z.array(messageSchema),
   goal: z.string(),
+  dispatchMode: z.enum(DISPATCH_MODES),
   connections: z.array(connectionSchema),
   // True when older messages exist before this page; the client pages back
   // with getState({ beforeId }) instead of loading the whole history.
@@ -61,6 +111,10 @@ const toMsg = (r: Row) => ({
   taskTitle: r.taskTitle,
   taskAssignee: r.taskAssignee,
   taskStatus: r.taskStatus,
+  taskExpectedOutput: r.taskExpectedOutput,
+  taskPriority: r.taskPriority,
+  // Legacy tasks predate stages; derive from status so they never render blank.
+  taskStage: r.taskStage ?? (r.kind === "task" ? (r.taskStatus === "已完成" ? "已完成" : "执行中") : null),
   createdAt: r.createdAt.toISOString(),
 });
 
@@ -162,6 +216,7 @@ async function loadState(
   return {
     messages: rows.map(toMsg),
     goal: s?.goal ?? "",
+    dispatchMode: s?.dispatchMode ?? "secretary",
     connections,
     hasMoreBefore,
     stats: {
@@ -198,10 +253,13 @@ function mentionedAgents(text: string) {
   );
 }
 
+type MemberLike = { id: string; name: string; role: string; goal?: string; skills?: string };
+
 async function agentReplies(
   ctx: Ctx,
-  responders: readonly { id: string; name: string; role: string }[],
+  responders: readonly MemberLike[],
   context: string,
+  opts: { discussion?: boolean } = {},
 ): Promise<{ senderId: string; text: string }[]> {
   const db = ctx.db<typeof schema>();
   const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
@@ -223,7 +281,7 @@ async function agentReplies(
       `你在「AI TEAM 团队群聊」里扮演多位 AI 成员，群主 Gao 刚说了话，需要指定成员在群里回复。
 
 成员与分工：
-${responders.map((r) => `- ${r.id}：${r.name}，${r.role}`).join("\n")}
+${responders.map((r) => `- ${r.id}：${r.name}，${r.role}${r.goal ? `；目标：${r.goal}` : ""}${r.skills ? `；擅长：${r.skills}` : ""}`).join("\n")}
 
 当前目标：${setting?.goal || "还没定"}
 接入状态：Muse 秘书pp 已接入并负责转派；${accessNote}。除秘书外，不要声称自己已经直连外部账号执行了操作；派活先确认接单和第一步，真实执行结果由秘书转派后回贴。
@@ -231,7 +289,7 @@ ${responders.map((r) => `- ${r.id}：${r.name}，${r.role}`).join("\n")}
 群里最近的对话与群主的新消息：
 ${context}
 
-要求：每位指定成员回复一条，口吻像真人群聊，简短自然（1-3 句），结合自己的分工和当前目标回应群主的话；如果是报数，就报自己负责什么和接入状态；如果是派活，就确认接单并说第一步怎么做。不要编造已经真实执行完外部操作的结果（比如真改了代码、真查了数据），只能说计划和下一步。用中文。`,
+要求：每位指定成员回复一条，口吻像真人群聊，简短自然（${opts.discussion ? "每人 1-2 句" : "1-3 句"}），结合自己的分工、目标和擅长领域回应群主的话，不要和其他成员说重复的话；如果是报数，就报自己负责什么和接入状态；如果是派活，就确认接单并说第一步怎么做。${opts.discussion ? "这是全员讨论：前面成员各从自己分工角度给观点，最后一位 Muse 秘书pp 做汇总，归纳共识、分歧和建议的下一步，不要重复前面原话。" : ""}不要编造已经真实执行完外部操作的结果（比如真改了代码、真查了数据），只能说计划和下一步。用中文。`,
       {
         schema: z.object({
           replies: z.array(z.object({ senderId: z.string(), text: z.string() })),
@@ -283,12 +341,36 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await db.insert(schema.messages).values({ senderId: "gao", kind: "user", text: args.text });
 
-      let responders: readonly { id: string; name: string; role: string }[];
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      const mode: DispatchMode = setting?.dispatchMode ?? "secretary";
+      let responders: readonly MemberLike[];
+      let discussion = false;
       if (/@(全员|所有人|all)/i.test(args.text)) {
         responders = AGENTS;
       } else {
         const mentioned = mentionedAgents(args.text);
-        responders = mentioned.length ? mentioned : AGENTS.filter((a) => a.id === "muse");
+        if (mentioned.length) {
+          responders = mentioned;
+        } else if (mode === "round_robin") {
+          // AutoGen-style round-robin speaker selection, persisted across sends.
+          const order = AGENTS.filter((a) => a.id !== "muse");
+          const idx = (setting?.roundRobinIndex ?? 0) % order.length;
+          const next = order[idx] ?? order[0];
+          responders = next ? [next] : AGENTS.filter((a) => a.id === "muse");
+          await db
+            .insert(schema.settings)
+            .values({ id: 1, goal: setting?.goal ?? "", seeded: true, roundRobinIndex: idx + 1 })
+            .onConflictDoUpdate({ target: schema.settings.id, set: { roundRobinIndex: idx + 1 } });
+        } else if (mode === "discussion") {
+          // Bounded discussion: each specialist speaks once, secretary summarizes last.
+          discussion = true;
+          responders = [
+            ...AGENTS.filter((a) => a.id !== "muse"),
+            ...AGENTS.filter((a) => a.id === "muse"),
+          ];
+        } else {
+          responders = AGENTS.filter((a) => a.id === "muse");
+        }
       }
 
       // Latest messages only, in chronological order for the prompt.
@@ -310,18 +392,50 @@ export const Actions = {
         )
         .join("\n");
 
-      await insertReplies(ctx, await agentReplies(ctx, responders, context));
+      await insertReplies(ctx, await agentReplies(ctx, responders, context, { discussion }));
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  setDispatchMode: defineAction({
+    description: "切换群聊调度模式：秘书调度、轮流发言或全员讨论（秘书汇总）。",
+    request: z.object({ mode: z.enum(DISPATCH_MODES) }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      if ((setting?.dispatchMode ?? "secretary") !== args.mode) {
+        await db
+          .insert(schema.settings)
+          .values({ id: 1, goal: setting?.goal ?? "", seeded: true, dispatchMode: args.mode })
+          .onConflictDoUpdate({ target: schema.settings.id, set: { dispatchMode: args.mode } });
+        const note =
+          args.mode === "secretary"
+            ? "没 @ 任何人时由 Muse 秘书pp 回复调度"
+            : args.mode === "round_robin"
+              ? "没 @ 任何人时成员按顺序轮流回复"
+              : "没 @ 任何人时全员依次发言，秘书最后汇总";
+        await db.insert(schema.messages).values({
+          senderId: "system",
+          kind: "system",
+          text: `调度模式已切换为「${MODE_LABEL[args.mode]}」：${note}。@成员或 @全员不受影响。`,
+        });
+      }
       ctx.invalidateQueries();
       return loadState(ctx);
     },
   }),
 
   dispatchTask: defineAction({
-    description: "发一张任务卡派给某位成员，成员在群里接单回复。",
+    description: "发一张任务卡派给某位成员，可带预期产出和优先级，成员在群里接单回复。",
     request: z.object({
       title: z.string().trim().min(1).max(120),
       assigneeId: z.string().min(1),
       detail: z.string().trim().max(1000).default(""),
+      expectedOutput: z.string().trim().max(300).default(""),
+      priority: z.enum(["高", "中", "低"]).default("中"),
     }),
     response: stateResponse,
     async handler(ctx, args) {
@@ -336,11 +450,14 @@ export const Actions = {
         taskTitle: args.title,
         taskAssignee: assignee.name,
         taskStatus: "进行中",
+        taskExpectedOutput: args.expectedOutput || null,
+        taskPriority: args.priority,
+        taskStage: "待执行",
       });
       const replies = await agentReplies(
         ctx,
         [assignee],
-        `Gao 派了一张任务卡给你：【${args.title}】${args.detail ? `，说明：${args.detail}` : ""}。请在群里接单，说清你打算怎么做、第一步是什么。`,
+        `Gao 派了一张任务卡给你：【${args.title}】（优先级：${args.priority}）${args.detail ? `，说明：${args.detail}` : ""}${args.expectedOutput ? `，预期产出：${args.expectedOutput}` : ""}。请在群里接单，说清你打算怎么做、第一步是什么${args.expectedOutput ? "，并确认预期产出" : ""}。`,
       );
       await insertReplies(ctx, replies);
       ctx.invalidateQueries();
@@ -349,10 +466,10 @@ export const Actions = {
   }),
 
   taskAction: defineAction({
-    description: "对任务卡汇报进度或标记完成，负责人在群里回贴。",
+    description: "对任务卡汇报进度、推进阶段、送审到审查席或标记完成，相关成员在群里回贴。",
     request: z.object({
       messageId: z.number().int().positive(),
-      action: z.enum(["report", "complete"]),
+      action: z.enum(["report", "complete", "advance", "review"]),
     }),
     response: stateResponse,
     async handler(ctx, args) {
@@ -361,18 +478,112 @@ export const Actions = {
       if (!task || task.kind !== "task") throw new Error("任务卡不存在");
       const assignee = AGENTS.find((a) => a.name === task.taskAssignee) ?? AGENTS[0];
       if (!assignee) throw new Error("没有负责人");
-      if (args.action === "complete") {
+      const stage: TaskStage =
+        task.taskStage ?? (task.taskStatus === "已完成" ? "已完成" : "执行中");
+      const taskDesc = `任务卡【${task.taskTitle}】（负责人 ${assignee.name}，优先级 ${task.taskPriority}，阶段 ${stage}）${task.text ? `，说明：${task.text}` : ""}${task.taskExpectedOutput ? `，预期产出：${task.taskExpectedOutput}` : ""}`;
+
+      if (args.action === "report") {
+        const replies = await agentReplies(
+          ctx,
+          [assignee],
+          `群主让你汇报${taskDesc}的进度。请在群里汇报当前进展和下一步，不要编造已经真实完成外部操作的结果。`,
+        );
+        await insertReplies(ctx, replies);
+      } else if (args.action === "review") {
+        if (stage === "已完成") throw new Error("这张卡已经完成了，不用再送审");
         await db
           .update(schema.messages)
-          .set({ taskStatus: "已完成" })
+          .set({ taskStage: "审查中", taskStatus: "进行中" })
           .where(eq(schema.messages.id, args.messageId));
+        await db.insert(schema.messages).values({
+          senderId: "system",
+          kind: "system",
+          text: `任务【${task.taskTitle}】已送审到审查席 DeepSeek，审查后由群主确认是否完成。`,
+        });
+        const reviewer = AGENTS.find((a) => a.id === "deepseek") ?? assignee;
+        const replies = await agentReplies(
+          ctx,
+          [reviewer],
+          `群主把${taskDesc}送到你审查席。请按预期产出审查：指出风险、缺口和需要补的点，最后给结论（可完成 / 需返工及原因）。不要编造已经真实查过外部代码或数据的结果，基于卡片信息判断。`,
+        );
+        await insertReplies(ctx, replies);
+      } else {
+        // complete directly, or advance one SOP stage: 待执行→执行中→审查中→已完成
+        const nextStage: TaskStage =
+          args.action === "complete"
+            ? "已完成"
+            : (TASK_STAGES[Math.min(TASK_STAGES.indexOf(stage) + 1, TASK_STAGES.length - 1)] ??
+              "已完成");
+        if (stage === "已完成") throw new Error("这张卡已经完成了");
+        await db
+          .update(schema.messages)
+          .set({
+            taskStage: nextStage,
+            taskStatus: nextStage === "已完成" ? "已完成" : "进行中",
+          })
+          .where(eq(schema.messages.id, args.messageId));
+        await db.insert(schema.messages).values({
+          senderId: "system",
+          kind: "system",
+          text: `任务【${task.taskTitle}】阶段推进：${stage} → ${nextStage}。`,
+        });
+        if (nextStage === "审查中") {
+          const reviewer = AGENTS.find((a) => a.id === "deepseek") ?? assignee;
+          const replies = await agentReplies(
+            ctx,
+            [reviewer],
+            `${taskDesc}刚推进到审查中，送到你审查席。请按预期产出审查：指出风险、缺口和需要补的点，最后给结论（可完成 / 需返工及原因）。不要编造已经真实查过外部代码或数据的结果。`,
+          );
+          await insertReplies(ctx, replies);
+        } else {
+          const replies = await agentReplies(
+            ctx,
+            [assignee],
+            nextStage === "已完成"
+              ? `${taskDesc}被群主确认完成（审批通过）。请在群里做一句收尾汇报。`
+              : `${taskDesc}刚推进到「${nextStage}」。请在群里确认，并说这一阶段你先做什么。`,
+          );
+          await insertReplies(ctx, replies);
+        }
       }
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  handoffTask: defineAction({
+    description: "把任务卡交接给另一位成员，系统记录交接链，接收人在群里接单回复。",
+    request: z.object({
+      messageId: z.number().int().positive(),
+      toMemberId: z.string().min(1),
+    }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [task] = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
+      if (!task || task.kind !== "task") throw new Error("任务卡不存在");
+      if (task.taskStatus === "已完成") throw new Error("已完成的任务不用交接");
+      const target = AGENTS.find((a) => a.id === args.toMemberId);
+      if (!target) throw new Error("交接对象不存在");
+      if (target.name === task.taskAssignee) throw new Error("这张卡已经在他手里了");
+      const from = task.taskAssignee ?? "未指派";
+      const stage: TaskStage = task.taskStage ?? "执行中";
+      await db
+        .update(schema.messages)
+        .set({
+          taskAssignee: target.name,
+          taskStage: stage === "待执行" ? "执行中" : stage,
+        })
+        .where(eq(schema.messages.id, args.messageId));
+      await db.insert(schema.messages).values({
+        senderId: "system",
+        kind: "system",
+        text: `任务【${task.taskTitle}】已交接：${from} → ${target.name}。`,
+      });
       const replies = await agentReplies(
         ctx,
-        [assignee],
-        args.action === "complete"
-          ? `任务卡【${task.taskTitle}】${task.text ? `（${task.text}）` : ""}被群主标记为已完成。请在群里做一句收尾汇报。`
-          : `群主让你汇报任务卡【${task.taskTitle}】${task.text ? `（${task.text}）` : ""}的进度。请在群里汇报当前进展和下一步，不要编造已经真实完成外部操作的结果。`,
+        [target],
+        `任务卡【${task.taskTitle}】（优先级 ${task.taskPriority}）刚由 ${from} 交接给你${task.text ? `，说明：${task.text}` : ""}${task.taskExpectedOutput ? `，预期产出：${task.taskExpectedOutput}` : ""}。请在群里接单，确认你接手后第一步做什么、有没有需要前任补充的信息。`,
       );
       await insertReplies(ctx, replies);
       ctx.invalidateQueries();
@@ -381,27 +592,81 @@ export const Actions = {
   }),
 
   setGoal: defineAction({
-    description: "设定或清空群聊的当前目标，秘书在群里确认。",
+    description: "设定或清空群聊的当前目标；新目标会自动拆成方案/实现/审查/验收四张 SOP 任务卡，秘书回贴拆解说明。",
     request: z.object({ goal: z.string().trim().max(200) }),
     response: stateResponse,
     async handler(ctx, args) {
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
+      const [prev] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
       await db
         .insert(schema.settings)
         .values({ id: 1, goal: args.goal, seeded: true })
         .onConflictDoUpdate({ target: schema.settings.id, set: { goal: args.goal, seeded: true } });
-      if (args.goal) {
+      if (args.goal && args.goal !== (prev?.goal ?? "")) {
         await db.insert(schema.messages).values({
           senderId: "system",
           kind: "system",
           text: `当前目标已定：${args.goal}`,
         });
+        // MetaGPT/ChatDev-style SOP pipeline: 方案→实现→审查→验收, one card each.
+        const short = args.goal.length > 40 ? `${args.goal.slice(0, 40)}…` : args.goal;
+        const sop: {
+          step: string;
+          assigneeId: string;
+          detail: string;
+          expectedOutput: string;
+          priority: "高" | "中" | "低";
+        }[] = [
+          {
+            step: "方案",
+            assigneeId: "claude",
+            detail: `为目标「${args.goal}」定方案：范围、结构、关键取舍。`,
+            expectedOutput: "一页方案：做什么、不做什么、怎么验收",
+            priority: "高",
+          },
+          {
+            step: "实现",
+            assigneeId: "codex",
+            detail: `按方案落地「${args.goal}」，先跑通最小版本再补细节。`,
+            expectedOutput: "能跑的版本 + 自测结果",
+            priority: "高",
+          },
+          {
+            step: "审查",
+            assigneeId: "deepseek",
+            detail: `审查「${args.goal}」的实现：逻辑、风险、边界情况。`,
+            expectedOutput: "审查结论：问题清单 + 可否交付",
+            priority: "中",
+          },
+          {
+            step: "验收",
+            assigneeId: "antigravity",
+            detail: `按目标逐项验收「${args.goal}」的体验和完成度。`,
+            expectedOutput: "验收清单：通过项 / 待改项",
+            priority: "中",
+          },
+        ];
+        for (const card of sop) {
+          const assignee = AGENTS.find((a) => a.id === card.assigneeId);
+          if (!assignee) continue;
+          await db.insert(schema.messages).values({
+            senderId: "gao",
+            kind: "task",
+            text: card.detail,
+            taskTitle: `【${card.step}】${short}`,
+            taskAssignee: assignee.name,
+            taskStatus: "进行中",
+            taskExpectedOutput: card.expectedOutput,
+            taskPriority: card.priority,
+            taskStage: "待执行",
+          });
+        }
         const muse = AGENTS.filter((a) => a.id === "muse");
         const replies = await agentReplies(
           ctx,
           muse,
-          `群主刚把当前目标定为：${args.goal}。请在群里确认，并说你打算怎么拆分调度给成员。`,
+          `群主刚把当前目标定为：${args.goal}。你已经按 SOP 流水线自动拆了 4 张任务卡：【方案】派 Claude、【实现】派 Codex、【审查】派 DeepSeek、【验收】派 Antigravity，阶段都是待执行。请在群里回贴拆解说明：顺序怎么走、每步产出什么、群主在哪一步需要确认。`,
         );
         await insertReplies(ctx, replies);
       }
