@@ -17,23 +17,28 @@ type Msg = State["messages"][number];
 type Conn = State["connections"][number];
 type ConnStatus = Conn["status"];
 type Filter = "all" | "tasks" | "open" | "done";
-type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff" | "board" | "templates" | "termination" | "export" | "editMember";
+type Sheet = null | "members" | "task" | "menu" | "goal" | "login" | "mode" | "member" | "handoff" | "board" | "templates" | "termination" | "export" | "editMember" | "memory";
 type View = "chat" | "workflow" | "board" | "trace" | "overview";
-const VIEWS: { id: View; label: string }[] = [
-  { id: "chat", label: "群聊" }, { id: "workflow", label: "工作流" },
-  { id: "board", label: "看板" }, { id: "trace", label: "轨迹" }, { id: "overview", label: "概览" },
+const VIEWS: { id: View; label: string; icon: string }[] = [
+  { id: "chat", label: "群聊", icon: "◉" }, { id: "workflow", label: "工作流", icon: "⬢" },
+  { id: "board", label: "看板", icon: "▦" }, { id: "trace", label: "轨迹", icon: "⌁" }, { id: "overview", label: "概览", icon: "◎" },
 ];
 const TEMPLATES_UI = [
   { id: "website", name: "做网站", desc: "方案→界面→实现→审查", icon: "◐" },
   { id: "code", name: "写代码", desc: "设计→实现→审查→补齐", icon: "</>" },
   { id: "research", name: "查资料", desc: "定问题→搜集→核对→成文", icon: "⌕" },
   { id: "modeling", name: "做建模", desc: "对照→建模→体验验收→审查", icon: "⬡" },
+  { id: "bugfix", name: "修 Bug", desc: "复现→定位→修复→回归审查", icon: "⚒" },
+  { id: "game", name: "做游戏", desc: "玩法→原型→体验→审查", icon: "♞" },
+  { id: "analysis", name: "做分析", desc: "定问题→搜集→核对→成文", icon: "∿" },
+  { id: "video", name: "做视频", desc: "脚本→画面→剪辑→审查", icon: "▶" },
   { id: "doc", name: "写文档", desc: "提纲→初稿→审查→润色", icon: "☰" },
 ];
 const TRACE_LABEL: Record<string, string> = {
   dispatch: "派卡", decision: "调度", handoff: "交接", review: "送审/审批门",
   complete: "完成", advance: "推进", goal: "定目标", template: "模板",
   config: "配置", system: "系统", import: "导入", summary: "汇总",
+  memory: "记忆", rollback: "返工/回滚", parallel: "并行", route: "智能路由",
 };
 function downloadText(filename: string, text: string, type: string) {
   const url = URL.createObjectURL(new Blob([text], { type }));
@@ -262,6 +267,12 @@ export function App() {
   const [exported, setExported] = useState<{ json: string; markdown: string } | null>(null);
   const [importText, setImportText] = useState("");
   const [confirmImport, setConfirmImport] = useState(false);
+  const [taskDependsOn, setTaskDependsOn] = useState<string>("");
+  const [memContent, setMemContent] = useState("");
+  const [memMember, setMemMember] = useState<string>("shared");
+  const [memPinned, setMemPinned] = useState(false);
+  const [customTplName, setCustomTplName] = useState("");
+  const [termParallel, setTermParallel] = useState(3);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -283,7 +294,9 @@ export function App() {
   const goal = latest?.goal ?? "";
   const dispatchMode: DispatchMode = latest?.dispatchMode ?? "secretary";
   const connections = latest?.connections ?? [];
-  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [], completionRate: 0, avgTaskAgeHours: 0, openAvgAgeHours: 0 };
+  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [], completionRate: 0, avgTaskAgeHours: 0, openAvgAgeHours: 0, blockedTasks: 0, readyTasks: 0, retryTotal: 0, memoryCount: 0 };
+  const memories = latest?.memories ?? [];
+  const customTemplates = latest?.customTemplates ?? [];
   const memberConfigs = latest?.memberConfigs ?? [];
   const traces = latest?.traces ?? [];
   const configOf = useCallback((id: string) => memberConfigs.find((c) => c.memberId === id), [memberConfigs]);
@@ -358,13 +371,14 @@ export function App() {
       detail: string;
       expectedOutput: string;
       priority: Priority;
+      dependsOnId: number | null;
     }) => api.dispatchTask(vars),
     onMutate: (vars) => {
       const key = addPending({
         kind: "task",
         text: vars.detail,
         title: vars.title,
-        assigneeName: memberOf(vars.assigneeId)?.name ?? vars.assigneeId,
+        assigneeName: vars.assigneeId === "auto" ? "秘书智能派活" : (memberOf(vars.assigneeId)?.name ?? vars.assigneeId),
       });
       setSheet(null);
       return { key };
@@ -376,6 +390,7 @@ export function App() {
       setTaskDetail("");
       setTaskExpected("");
       setTaskPriority("中");
+      setTaskDependsOn("");
     },
     onError: (e, _vars, ctx) => {
       removePending(ctx?.key);
@@ -387,7 +402,7 @@ export function App() {
   const taskAction = useMutation({
     mutationFn: (v: {
       messageId: number;
-      action: "report" | "complete" | "advance" | "review";
+      action: "report" | "complete" | "advance" | "review" | "reject" | "rollback";
     }) => api.taskAction(v),
     onSuccess: apply,
     onError,
@@ -407,6 +422,14 @@ export function App() {
   );
   const onTaskReview = useCallback(
     (messageId: number) => taskMutate({ messageId, action: "review" }),
+    [taskMutate],
+  );
+  const onTaskReject = useCallback(
+    (messageId: number) => taskMutate({ messageId, action: "reject" }),
+    [taskMutate],
+  );
+  const onTaskRollback = useCallback(
+    (messageId: number) => taskMutate({ messageId, action: "rollback" }),
     [taskMutate],
   );
   const onMemberCard = useCallback((memberId: string) => {
@@ -482,7 +505,7 @@ export function App() {
     onError,
   });
   const setTermination = useMutation({
-    mutationFn: (v: { maxRounds: number; discussionRounds: number }) => api.setTermination(v),
+    mutationFn: (v: { maxRounds: number; discussionRounds: number; parallelLimit: number }) => api.setTermination(v),
     onSuccess: (data) => { apply(data); setSheet(null); },
     onError,
   });
@@ -491,6 +514,33 @@ export function App() {
     onSuccess: (data) => setExported(data),
     onError,
   });
+  const addMemory = useMutation({
+    mutationFn: (v: { memberId: string; content: string; pinned: boolean }) => api.addMemory(v),
+    onSuccess: (data) => { apply(data); setMemContent(""); setMemPinned(false); },
+    onError,
+  });
+  const updateMemory = useMutation({
+    mutationFn: (v: { id: number; pinned?: boolean; remove?: boolean }) => api.updateMemory(v),
+    onSuccess: apply, onError,
+  });
+  const distill = useMutation({
+    mutationFn: () => api.distillMemory({}),
+    onSuccess: apply, onError,
+  });
+  const parallel = useMutation({
+    mutationFn: () => api.advanceReady({}),
+    onSuccess: (data) => { apply(data); setView("workflow"); },
+    onError,
+  });
+  const saveTpl = useMutation({
+    mutationFn: (name: string) => api.saveCustomTemplate({ name }),
+    onSuccess: (data) => { apply(data); setCustomTplName(""); },
+    onError,
+  });
+  const deleteTpl = useMutation({
+    mutationFn: (id: number) => api.deleteCustomTemplate({ id }),
+    onSuccess: apply, onError,
+  });
   const importMut = useMutation({
     mutationFn: (json: string) => api.importData({ json }),
     onSuccess: (data) => { applyFresh(data); setSheet(null); setImportText(""); setConfirmImport(false); setView("chat"); },
@@ -498,6 +548,8 @@ export function App() {
   });
 
   const busy =
+    parallel.isPending ||
+    distill.isPending ||
     applyTemplate.isPending ||
     send.isPending ||
     summary.isPending ||
@@ -519,7 +571,11 @@ export function App() {
               ? "Muse 秘书pp 正在汇总进度…"
               : applyTemplate.isPending
                 ? "秘书正在按模板拆卡…"
-                : "";
+                : parallel.isPending
+                  ? "秘书正在并行开工…"
+                  : distill.isPending
+                    ? "秘书正在沉淀团队记忆…"
+                    : "";
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
@@ -691,7 +747,9 @@ export function App() {
 
   const assigneeConn = connOf(taskAssignee);
   const assigneeNote =
-    taskAssignee === "muse"
+    taskAssignee === "auto"
+      ? "秘书按任务意图和成员手头负载自动选人：界面→Antigravity、审查→DeepSeek、代码→Codex、方案→Claude、全栈→Trae CN。"
+      : taskAssignee === "muse"
       ? "秘书已接入，可以直接调度跟进。"
       : assigneeConn?.status === "logged_in"
         ? "已标记在官方端登录，待秘书确认真接入后直达；现在先由秘书转派记录。"
@@ -729,22 +787,22 @@ export function App() {
   return (
     <div className="mx-auto flex h-dvh w-full max-w-2xl flex-col bg-[var(--bg)] text-[var(--text)]">
       {/* Compact header: members, goal, task and login status in two rows */}
-      <header className="pt-safe shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
+      <header className="pt-safe shrink-0 border-b border-[var(--border)] bg-[color-mix(in_srgb,var(--bg)_82%,transparent)] backdrop-blur-xl">
         <div className="flex items-center gap-3 px-4 pt-2.5">
           <button
             type="button"
             aria-label="查看群成员"
             onClick={() => setSheet("members")}
-            className="flex shrink-0 -space-x-3"
+            className="flex shrink-0 -space-x-2.5"
           >
             {MEMBERS.map((m) => (
-              <Avatar key={m.id} id={m.id} size={26} presence={presenceOf(m.id)} />
+              <Avatar key={m.id} id={m.id} size={22} presence={presenceOf(m.id)} />
             ))}
           </button>
           <div className="min-w-0 flex-1">
-            <p className="truncate text-[15px] font-bold">7人 · 秘书已接入</p>
-            <p className="truncate text-[12.5px] text-[var(--faint)]">
-              登录 {loggedCount}/5 · {stats.messages} 条
+            <p className="truncate text-[15px] font-bold whitespace-nowrap">7人 · <span className="grad-text">秘书在线</span></p>
+            <p className="truncate text-[12px] whitespace-nowrap text-[var(--faint)]">
+              登录{loggedCount}/5 · 记忆{stats.memoryCount}条
             </p>
           </div>
           <button
@@ -764,9 +822,9 @@ export function App() {
             type="button"
             aria-label="群聊更多操作"
             onClick={() => setSheet("menu")}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--surface)] text-lg font-bold shadow-sm ring-1 ring-[var(--border)]"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--surface)] text-base font-bold shadow-sm ring-1 ring-[var(--border)]"
           >
-            ···
+            ⋯
           </button>
         </div>
 
@@ -789,7 +847,7 @@ export function App() {
             onClick={() => setSheet("board")}
             className="shrink-0 rounded-full bg-[var(--surface)] px-3.5 py-2 text-[13.5px] font-medium shadow-sm ring-1 ring-[var(--border)]"
           >
-            任务 {stats.openTasks} 进行
+            任务 {stats.openTasks} 进行{stats.blockedTasks > 0 ? ` · 阻塞 ${stats.blockedTasks}` : ""}
           </button>
           <button
             type="button"
@@ -801,14 +859,16 @@ export function App() {
           </button>
         </div>
 
-        <nav aria-label="工作台视图" className="flex gap-1.5 px-4 pb-3">
-          {VIEWS.map((v) => (
-            <button key={v.id} type="button" aria-label={`切换到${v.label}视图`} aria-pressed={view === v.id}
-              onClick={() => setView(v.id)}
-              className={`flex-1 rounded-full py-2 text-[14px] font-semibold ${view === v.id ? "bg-[var(--text)] text-[var(--bg)]" : "bg-[var(--surface)] ring-1 ring-[var(--border)]"}`}>
-              {v.label}{v.id === "trace" && traces.length ? ` ${traces.length}` : ""}
-            </button>
-          ))}
+        <nav aria-label="工作台视图" className="px-4 pb-3">
+          <div className="flex gap-1 rounded-full bg-[var(--surface-2)] p-1 ring-1 ring-[var(--border)]">
+            {VIEWS.map((v) => (
+              <button key={v.id} type="button" aria-label={`切换到${v.label}视图`} aria-pressed={view === v.id}
+                onClick={() => setView(v.id)}
+                className={`flex-1 rounded-full py-2 text-[13.5px] font-semibold whitespace-nowrap ${view === v.id ? "grad-bg pop-shadow text-white" : "text-[var(--dim)]"}`}>
+                <span aria-hidden className="mr-0.5">{v.icon}</span>{v.label}{v.id === "trace" && traces.length ? ` ${traces.length}` : ""}
+              </button>
+            ))}
+          </div>
         </nav>
 
         {searchOpen && view === "chat" && (
@@ -928,6 +988,9 @@ export function App() {
           onLogin={() => setSheet("login")}
           onSummary={() => summary.mutate()} summaryBusy={summary.isPending}
           onMember={onMemberCard}
+          memories={memories}
+          onMemory={() => setSheet("memory")}
+          onParallel={() => parallel.mutate()} parallelBusy={parallel.isPending}
         />
       )}
 
@@ -935,7 +998,15 @@ export function App() {
       <div className={`relative min-h-0 flex-1 ${view === "chat" ? "" : "hidden"}`}>
         <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="群聊消息" className="h-full overflow-y-auto px-4 py-4">
           {state.isPending && (
-            <p className="py-10 text-center text-sm text-[var(--faint)]">正在进群…</p>
+            <div aria-label="正在进群" className="flex flex-col gap-4 py-4">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className={`flex gap-2.5 ${i === 1 ? "flex-row-reverse" : ""}`}>
+                  <span className="skeleton h-10 w-10 shrink-0 rounded-full" aria-hidden />
+                  <span className={`skeleton h-16 rounded-3xl ${i === 1 ? "w-1/2" : "w-2/3"}`} aria-hidden />
+                </div>
+              ))}
+              <p className="text-center text-sm text-[var(--faint)]">正在进群…</p>
+            </div>
           )}
           {state.error && (
             <p className="py-10 text-center text-sm text-[var(--danger)]">
@@ -1028,7 +1099,7 @@ export function App() {
                 (msg.kind === "agent" || msg.kind === "user") &&
                 new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime() < 5 * 60_000;
               return (
-                <div key={msg.id} id={`msg-${msg.id}`} className="flex scroll-mt-4 flex-col gap-4 rounded-3xl">
+                <div key={msg.id} id={`msg-${msg.id}`} className="msg-in flex scroll-mt-4 flex-col gap-4 rounded-3xl">
                   {showDay && (
                     <p className="text-center text-[12.5px] font-medium text-[var(--faint)]">
                       {dayLabel(msg.createdAt)}
@@ -1044,6 +1115,8 @@ export function App() {
                     onComplete={onTaskComplete}
                     onAdvance={onTaskAdvance}
                     onReview={onTaskReview}
+                    onReject={onTaskReject}
+                    onRollback={onTaskRollback}
                     onHandoff={onTaskHandoff}
                     onMember={onMemberCard}
                     roleLabel={roleOf(msg.senderId)}
@@ -1081,8 +1154,8 @@ export function App() {
       </div>
 
       {/* Composer */}
-      <footer className={`pb-safe shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-3 pt-2 ${view === "chat" ? "" : "hidden"}`}>
-        <div className="grid grid-cols-5 gap-1.5 pb-2">
+      <footer className={`pb-safe shrink-0 border-t border-[var(--border)] bg-[color-mix(in_srgb,var(--bg)_85%,transparent)] px-3 pt-2 backdrop-blur-xl ${view === "chat" ? "" : "hidden"}`}>
+        <div className="grid grid-cols-6 gap-1.5 pb-2">
           <button
             type="button"
             disabled={busy}
@@ -1093,7 +1166,7 @@ export function App() {
             aria-label="@全员报数"
             className="truncate rounded-full bg-[var(--surface)] px-1 py-2 text-[12.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
           >
-            全员报数
+            报数
           </button>
           <button
             type="button"
@@ -1123,15 +1196,24 @@ export function App() {
           </button>
           <button
             type="button"
+            disabled={busy}
+            aria-label={`团队记忆，共 ${stats.memoryCount} 条`}
+            onClick={() => setSheet("memory")}
+            className="truncate rounded-full bg-[var(--surface)] px-1 py-2 text-[12.5px] font-medium shadow-sm ring-1 ring-[var(--border)] disabled:opacity-50"
+          >
+            记忆 {stats.memoryCount}
+          </button>
+          <button
+            type="button"
             aria-label={`登录接入，已标记 ${loggedCount}/5`}
             onClick={() => setSheet("login")}
-            className={`truncate rounded-full px-2 py-2 text-[13.5px] font-semibold shadow-sm ${
+            className={`truncate rounded-full px-0.5 py-2 text-[12px] font-semibold whitespace-nowrap shadow-sm ${
               loggedCount < 5
                 ? "bg-[var(--accent)] text-[var(--on-accent)]"
                 : "bg-[var(--surface)] ring-1 ring-[var(--border)]"
             }`}
           >
-            登录 {loggedCount}/5
+            登录{loggedCount}/5
           </button>
         </div>
         {error && (
@@ -1193,7 +1275,7 @@ export function App() {
           <button
             type="submit"
             disabled={busy || !draft.trim()}
-            className="h-12 shrink-0 rounded-full bg-[var(--accent)] px-6 text-[16px] font-semibold text-[var(--on-accent)] shadow-sm disabled:opacity-40"
+            className="grad-bg pop-shadow h-12 shrink-0 rounded-full px-6 text-[16px] font-semibold text-white disabled:opacity-40 disabled:shadow-none"
           >
             发送
           </button>
@@ -1210,9 +1292,9 @@ export function App() {
 
       {/* Sheets */}
       {sheet && (
-        <div className="fixed inset-0 z-20 flex items-end justify-center bg-black/35" role="dialog" aria-modal="true">
+        <div className="fade-in fixed inset-0 z-20 flex items-end justify-center bg-black/45 backdrop-blur-[2px]" role="dialog" aria-modal="true">
           <button type="button" aria-label="关闭面板" className="absolute inset-0" onClick={() => setSheet(null)} />
-          <div className="pb-safe relative max-h-[86dvh] w-full max-w-2xl overflow-y-auto rounded-t-3xl bg-[var(--surface)] px-5 pt-4 pb-5 text-[var(--text)] shadow-xl">
+          <div className="sheet-in pb-safe relative max-h-[88dvh] w-full max-w-2xl overflow-y-auto rounded-t-[28px] bg-[var(--surface)] px-5 pt-4 pb-5 text-[var(--text)] shadow-xl ring-1 ring-[var(--border)]">
             <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-[var(--surface-3)]" aria-hidden />
             <button
               type="button"
@@ -1297,6 +1379,7 @@ export function App() {
                     detail: taskDetail.trim(),
                     expectedOutput: taskExpected.trim(),
                     priority: taskPriority,
+                    dependsOnId: taskDependsOn ? Number(taskDependsOn) : null,
                   });
                 }}
               >
@@ -1319,6 +1402,15 @@ export function App() {
                 />
                 <p className="mt-4 text-sm font-medium">派给谁</p>
                 <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    aria-label="秘书智能派活，自动选人"
+                    aria-pressed={taskAssignee === "auto"}
+                    onClick={() => setTaskAssignee("auto")}
+                    className={`rounded-full px-3.5 py-1.5 text-sm font-semibold ${taskAssignee === "auto" ? "grad-bg pop-shadow text-white" : "bg-[var(--accent-soft)] text-[var(--accent)]"}`}
+                  >
+                    ✦ 智能派活
+                  </button>
                   {MEMBERS.filter((m) => m.id !== "gao").map((m) => (
                     <button
                       key={m.id}
@@ -1384,12 +1476,25 @@ export function App() {
                     </button>
                   ))}
                 </div>
+                <label className="mt-4 block text-sm font-medium" htmlFor="task-depends">依赖前置任务（可不选，不选就能并行开工）</label>
+                <select
+                  id="task-depends"
+                  aria-label="依赖前置任务"
+                  value={taskDependsOn}
+                  onChange={(e) => setTaskDependsOn(e.target.value)}
+                  className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[15px] outline-none"
+                >
+                  <option value="">无依赖 · 可立即并行开工</option>
+                  {messages.filter((m) => m.kind === "task" && m.taskStatus !== "已完成").slice(-20).reverse().map((m) => (
+                    <option key={m.id} value={m.id}>等【{m.taskTitle}】完成后再开工（{m.taskStage ?? ""}）</option>
+                  ))}
+                </select>
                 <button
                   type="submit"
                   disabled={dispatch.isPending || !taskTitle.trim()}
-                  className="mt-4 h-12 w-full rounded-full bg-[var(--accent)] text-[16px] font-semibold text-[var(--on-accent)] disabled:opacity-40"
+                  className="grad-bg pop-shadow mt-4 h-12 w-full rounded-full text-[16px] font-semibold text-white disabled:opacity-40 disabled:shadow-none"
                 >
-                  {dispatch.isPending ? "派发中…" : "派发到群里"}
+                  {dispatch.isPending ? "派发中…" : taskAssignee === "auto" ? "✦ 智能派发到群里" : "派发到群里"}
                 </button>
               </form>
             )}
@@ -1530,7 +1635,7 @@ export function App() {
                     </button>
                   ))}
                 </div>
-                <button type="button" onClick={() => { setTermMax(latest?.maxRounds ?? 6); setTermRounds(latest?.discussionRounds ?? 1); setSheet("termination"); }}
+                <button type="button" onClick={() => { setTermMax(latest?.maxRounds ?? 6); setTermRounds(latest?.discussionRounds ?? 1); setTermParallel(latest?.parallelLimit ?? 3); setSheet("termination"); }}
                   className="mt-3 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3.5 text-left ring-1 ring-[var(--border)]">
                   <span className="font-semibold">终止条件</span>
                   <span className="mt-0.5 block text-sm text-[var(--dim)]">单次最多 {latest?.maxRounds ?? 6} 条回复 · 全员讨论 {latest?.discussionRounds ?? 1} 轮，点这里调整</span>
@@ -1595,6 +1700,17 @@ export function App() {
                         </div>
                       )}
                     </dl>
+                    {m.id !== "gao" && memories.filter((mem) => mem.memberId === m.id || mem.memberId === "shared").length > 0 && (
+                      <div className="mt-3 rounded-2xl bg-[var(--surface-2)] px-4 py-3">
+                        <p className="text-[13px] font-semibold text-[var(--faint)]">他遵守的记忆（共享 + 个人）</p>
+                        <ul className="mt-1.5 flex flex-col gap-1 text-[14px] leading-relaxed">
+                          {memories.filter((mem) => mem.memberId === m.id || mem.memberId === "shared").slice(0, 5).map((mem) => (
+                            <li key={mem.id} className="break-words">{mem.pinned ? "📌 " : "· "}{mem.content}</li>
+                          ))}
+                        </ul>
+                        <button type="button" aria-label="打开团队记忆" onClick={() => setSheet("memory")} className="mt-2 text-sm font-semibold text-[var(--accent)]">管理团队记忆 →</button>
+                      </div>
+                    )}
                     {m.id !== "gao" && (
                       <button type="button" aria-label={`配置 ${m.name} 的角色和风格`}
                         onClick={() => { const c = configOf(m.id); setEditRole(c?.role ?? m.role); setEditGoal(c?.goal ?? m.goal); setEditSkills(c?.skills ?? m.skills); setEditStyle(c?.style ?? ""); setError(""); setSheet("editMember"); }}
@@ -1762,7 +1878,28 @@ export function App() {
                   placeholder={goal || "比如：学校建模还原到 7 分"} {...FIELDS.applyTemplate.topic}
                   className="mt-1.5 h-12 w-full rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
                 {error && <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">{error}</p>}
-                <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {customTemplates.length > 0 && (
+                  <>
+                    <h3 className="mt-5 font-semibold">我的模板</h3>
+                    <div className="mt-2 flex flex-col gap-2">
+                      {customTemplates.map((t) => (
+                        <div key={t.id} className="flex items-center gap-2 rounded-2xl bg-[var(--accent-soft)] px-4 py-3 ring-1 ring-[var(--border)]">
+                          <button type="button" aria-label={`套用我的模板：${t.name}`} disabled={applyTemplate.isPending}
+                            onClick={() => { setError(""); applyTemplate.mutate({ templateId: `custom:${t.id}`, topic: templateTopic.trim() }); }}
+                            className="min-w-0 flex-1 text-left disabled:opacity-50">
+                            <span className="block font-bold">★ {t.name} <span className="text-[12px] font-medium text-[var(--faint)]">{t.cardCount} 张卡</span></span>
+                            <span className="mt-0.5 block truncate text-[13px] text-[var(--dim)]">{t.description}</span>
+                          </button>
+                          <button type="button" aria-label={`删除我的模板：${t.name}`} disabled={deleteTpl.isPending}
+                            onClick={() => deleteTpl.mutate(t.id)}
+                            className="shrink-0 rounded-full bg-[var(--surface)] px-3 py-1.5 text-sm font-medium text-[var(--danger)]">删除</button>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+                <h3 className="mt-5 font-semibold">内置模板 · {TEMPLATES_UI.length} 个</h3>
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {TEMPLATES_UI.map((t) => (
                     <button key={t.id} type="button" aria-label={`套用模板：${t.name}`} disabled={applyTemplate.isPending}
                       onClick={() => { setError(""); applyTemplate.mutate({ templateId: t.id, topic: templateTopic.trim() }); }}
@@ -1772,6 +1909,18 @@ export function App() {
                       <span className="mt-1 block text-[13px] font-semibold text-[var(--accent)]">{applyTemplate.isPending ? "拆卡中…" : "一键拆卡 →"}</span>
                     </button>
                   ))}
+                </div>
+                <h3 className="mt-6 font-semibold">把当前任务存为我的模板</h3>
+                <p className="mt-1 text-[13.5px] text-[var(--dim)]">取最近 8 张任务卡的分工和顺序存下来，下次一键按同样套路拆卡（卡间自动带依赖链）。</p>
+                <div className="mt-2.5 flex gap-2">
+                  <input aria-label="自定义模板名称" value={customTplName} onChange={(e) => setCustomTplName(e.target.value)}
+                    placeholder="模板名，比如：我的建模套路" {...FIELDS.saveCustomTemplate.name}
+                    className="h-12 min-w-0 flex-1 rounded-2xl bg-[var(--surface-2)] px-4 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                  <button type="button" aria-label="保存当前任务为模板" disabled={saveTpl.isPending || !customTplName.trim()}
+                    onClick={() => { setError(""); saveTpl.mutate(customTplName.trim()); }}
+                    className="h-12 shrink-0 rounded-full bg-[var(--accent)] px-5 font-semibold text-[var(--on-accent)] disabled:opacity-40">
+                    {saveTpl.isPending ? "保存中…" : "存模板"}
+                  </button>
                 </div>
               </>
             )}
@@ -1787,6 +1936,13 @@ export function App() {
                   <button type="button" aria-label="增加单次回复上限" onClick={() => setTermMax((n) => Math.min(18, n + 1))} className="h-11 w-11 rounded-full bg-[var(--surface-3)] text-xl font-bold">+</button>
                   <span className="text-[13px] text-[var(--faint)]">@全员是 6 条，讨论 2 轮最多 12 条</span>
                 </div>
+                <p className="mt-5 text-sm font-medium">并行开工上限（1–8 张）</p>
+                <div className="mt-2 flex items-center gap-3">
+                  <button type="button" aria-label="减少并行开工上限" onClick={() => setTermParallel((n) => Math.max(1, n - 1))} className="h-11 w-11 rounded-full bg-[var(--surface-3)] text-xl font-bold">−</button>
+                  <span className="min-w-16 text-center text-2xl font-bold" aria-live="polite">{termParallel} 张</span>
+                  <button type="button" aria-label="增加并行开工上限" onClick={() => setTermParallel((n) => Math.min(8, n + 1))} className="h-11 w-11 rounded-full bg-[var(--surface-3)] text-xl font-bold">+</button>
+                  <span className="text-[13px] text-[var(--faint)]">工作流里「并行开工」一次最多启动这么多张</span>
+                </div>
                 <p className="mt-5 text-sm font-medium">全员讨论轮数（1–3）</p>
                 <div className="mt-2 flex gap-2">
                   {[1, 2, 3].map((n) => (
@@ -1796,7 +1952,7 @@ export function App() {
                 </div>
                 {error && <p role="alert" className="mt-3 text-[13px] text-[var(--danger)]">{error}</p>}
                 <button type="button" disabled={setTermination.isPending}
-                  onClick={() => { setError(""); setTermination.mutate({ maxRounds: termMax, discussionRounds: termRounds }); }}
+                  onClick={() => { setError(""); setTermination.mutate({ maxRounds: termMax, discussionRounds: termRounds, parallelLimit: termParallel }); }}
                   className="mt-5 h-12 w-full rounded-full bg-[var(--accent)] text-[16px] font-semibold text-[var(--on-accent)] disabled:opacity-50">
                   {setTermination.isPending ? "保存中…" : "保存终止条件"}
                 </button>
@@ -1871,6 +2027,80 @@ export function App() {
               </form>
             )}
 
+            {sheet === "memory" && (
+              <>
+                <h2 className="pr-10 text-lg font-bold">团队记忆 · {memories.length} 条</h2>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                  沉淀下来的偏好、决策和约束，之后全员回复都会遵守，不用每次重复交代。置顶的优先注入。
+                </p>
+                {error && <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">{error}</p>}
+                <button type="button" disabled={distill.isPending}
+                  onClick={() => { setError(""); distill.mutate(); }}
+                  className="grad-bg pop-shadow mt-4 h-12 w-full rounded-full font-semibold text-white disabled:opacity-50 disabled:shadow-none">
+                  {distill.isPending ? "秘书提炼中…" : "✦ 让秘书从最近群聊自动沉淀"}
+                </button>
+                <form className="mt-5" onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!memContent.trim()) { setError("先写要记住的内容"); return; }
+                  setError("");
+                  addMemory.mutate({ memberId: memMember, content: memContent.trim(), pinned: memPinned });
+                }}>
+                  <label className="block text-sm font-medium" htmlFor="mem-content">手动记一条</label>
+                  <textarea id="mem-content" value={memContent} onChange={(e) => setMemContent(e.target.value)}
+                    placeholder="比如：验收标准是手机端无溢出；不要枪械类内容；回复先给结论"
+                    {...FIELDS.addMemory.content} rows={2}
+                    className="mt-1.5 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-[16px] outline-none placeholder:text-[var(--faint)]" />
+                  <p className="mt-3 text-sm font-medium">归属</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <button type="button" aria-label="记忆归属：团队共享" aria-pressed={memMember === "shared"} onClick={() => setMemMember("shared")}
+                      className={`rounded-full px-3.5 py-1.5 text-sm font-semibold ${memMember === "shared" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface-3)]"}`}>团队共享</button>
+                    {MEMBERS.filter((m) => m.id !== "gao").map((m) => (
+                      <button key={m.id} type="button" aria-label={`记忆归属：${m.name}`} aria-pressed={memMember === m.id} onClick={() => setMemMember(m.id)}
+                        className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium ${memMember === m.id ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface-3)]"}`}>
+                        <Avatar id={m.id} size={18} showDot={false} />{m.name}
+                      </button>
+                    ))}
+                    <button type="button" aria-label="置顶这条记忆" aria-pressed={memPinned} onClick={() => setMemPinned((v) => !v)}
+                      className={`rounded-full px-3.5 py-1.5 text-sm font-semibold ${memPinned ? "bg-[var(--warn)] text-white" : "bg-[var(--surface-3)]"}`}>📌 置顶</button>
+                  </div>
+                  <button type="submit" disabled={addMemory.isPending || !memContent.trim()}
+                    className="mt-4 h-12 w-full rounded-full bg-[var(--accent)] text-[16px] font-semibold text-[var(--on-accent)] disabled:opacity-40">
+                    {addMemory.isPending ? "沉淀中…" : "沉淀这条记忆"}
+                  </button>
+                </form>
+                {memories.length === 0 ? (
+                  <div className="mt-6 rounded-3xl bg-[var(--surface-2)] p-5 text-center">
+                    <p className="text-2xl" aria-hidden>🧠</p>
+                    <p className="mt-2 font-semibold">还没有团队记忆</p>
+                    <p className="mt-1 text-sm text-[var(--dim)]">点上面让秘书自动提炼，或手动记下你的偏好和验收标准。</p>
+                  </div>
+                ) : (
+                  <ul className="mt-5 flex flex-col gap-2">
+                    {memories.map((mem) => (
+                      <li key={mem.id} className={`rounded-2xl px-4 py-3 ring-1 ring-[var(--border)] ${mem.pinned ? "bg-[var(--warn-soft)]" : "bg-[var(--surface-2)]"}`}>
+                        <p className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold text-[var(--faint)]">
+                          <span className="rounded-full bg-[var(--surface)] px-2 py-0.5">{mem.memberId === "shared" ? "团队共享" : (memberOf(mem.memberId)?.name ?? mem.memberId)}</span>
+                          {mem.pinned && <span>📌 置顶</span>}
+                          <span>{mem.source === "distilled" ? "秘书提炼" : mem.source === "import" ? "导入" : "手动"} · {dayLabel(mem.createdAt)} {fmtTime(mem.createdAt)}</span>
+                        </p>
+                        <p className="mt-1.5 text-[15px] leading-relaxed break-words">{mem.content}</p>
+                        <p className="mt-2 flex gap-2">
+                          <button type="button" aria-label={`${mem.pinned ? "取消置顶" : "置顶"}记忆：${mem.content.slice(0, 20)}`}
+                            disabled={updateMemory.isPending}
+                            onClick={() => updateMemory.mutate({ id: mem.id, pinned: !mem.pinned })}
+                            className="rounded-full bg-[var(--surface)] px-3.5 py-1.5 text-sm font-medium disabled:opacity-50">{mem.pinned ? "取消置顶" : "置顶"}</button>
+                          <button type="button" aria-label={`删除记忆：${mem.content.slice(0, 20)}`}
+                            disabled={updateMemory.isPending}
+                            onClick={() => updateMemory.mutate({ id: mem.id, remove: true })}
+                            className="rounded-full bg-[var(--surface)] px-3.5 py-1.5 text-sm font-medium text-[var(--danger)] disabled:opacity-50">删除</button>
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+
             {sheet === "menu" && !confirmClear && (
               <>
                 <h2 className="pr-10 text-lg font-bold">群聊操作</h2>
@@ -1904,9 +2134,15 @@ export function App() {
                     数据概览（完成率 {stats.completionRate}%）
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setTemplateTopic(goal); setSheet("templates"); }}>
-                    任务模板库（一键拆卡）
+                    任务模板库（一键拆卡 · 我的模板 {customTemplates.length}）
                   </button>
-                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setTermMax(latest?.maxRounds ?? 6); setTermRounds(latest?.discussionRounds ?? 1); setSheet("termination"); }}>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("memory")}>
+                    团队记忆（{stats.memoryCount} 条 · 全员共享上下文）
+                  </button>
+                  <button type="button" disabled={parallel.isPending} className="py-3.5 text-left text-[16px] disabled:opacity-50" onClick={() => { setSheet(null); parallel.mutate(); }}>
+                    {parallel.isPending ? "并行开工中…" : `并行开工（可开工 ${stats.readyTasks} · 阻塞 ${stats.blockedTasks}）`}
+                  </button>
+                  <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setTermMax(latest?.maxRounds ?? 6); setTermRounds(latest?.discussionRounds ?? 1); setTermParallel(latest?.parallelLimit ?? 3); setSheet("termination"); }}>
                     终止条件（最多 {latest?.maxRounds ?? 6} 条 · 讨论 {latest?.discussionRounds ?? 1} 轮）
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => setSheet("export")}>
@@ -2000,6 +2236,8 @@ function WorkbenchPanel(props: {
   onJump: (id: number) => void; onGoal: () => void; onTemplates: () => void;
   onTask: () => void; onLogin: () => void; onSummary: () => void; summaryBusy: boolean;
   onMember: (id: string) => void;
+  memories: State["memories"]; onMemory: () => void;
+  onParallel: () => void; parallelBusy: boolean;
 }) {
   const { stats, messages } = props;
   const tasks = messages.filter((m) => m.kind === "task");
@@ -2022,8 +2260,19 @@ function WorkbenchPanel(props: {
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4" role="region" aria-label={`${VIEWS.find((v) => v.id === props.view)?.label}视图`}>
       {props.view === "workflow" && (
         <>
-          <h2 className="text-[17px] font-bold">工作流</h2>
-          <p className="mt-0.5 text-sm text-[var(--dim)]">目标→方案→实现→审查→验收，点节点定位到群里的任务卡。手机上可左右滑。</p>
+          <h2 className="text-[17px] font-bold">工作流 <span className="grad-text">依赖编排</span></h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">目标→方案→实现→审查→验收，卡间带依赖链：前置没完成，后面的自动阻塞；无依赖的可以并行开工。</p>
+          <div className="card-shadow mt-3 flex items-center gap-2 rounded-3xl bg-[var(--surface)] p-3 ring-1 ring-[var(--border)]">
+            <div className="min-w-0 flex-1 px-1">
+              <p className="text-[14px] font-bold">可开工 {stats.readyTasks} 张 · 阻塞 {stats.blockedTasks} 张</p>
+              <p className="truncate text-[12.5px] text-[var(--faint)]">上限内一次启动 · 返工/回滚 {stats.retryTotal} 次</p>
+            </div>
+            <button type="button" disabled={props.parallelBusy} onClick={props.onParallel}
+              aria-label="并行开工所有可执行的任务"
+              className="grad-bg pop-shadow shrink-0 rounded-full px-5 py-2.5 font-semibold text-white disabled:opacity-50 disabled:shadow-none">
+              {props.parallelBusy ? "开工中…" : "⚡ 并行开工"}
+            </button>
+          </div>
           <div className="mt-4 overflow-x-auto pb-2" aria-label="工作流节点图，可横向滑动">
             <div className="flex min-w-[640px] items-stretch gap-0">
               {steps.map((step, i) => {
@@ -2079,7 +2328,14 @@ function WorkbenchPanel(props: {
                       <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: stageTone(t.taskStage) }} />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate font-medium">{t.taskTitle}</span>
-                        <span className="block text-[12.5px] text-[var(--faint)]">{t.taskAssignee} · {t.taskPriority}优先级 · {dayLabel(t.createdAt)} {fmtTime(t.createdAt)}</span>
+                        <span className="block text-[12.5px] text-[var(--faint)]">{t.taskAssignee} · {t.taskPriority}优先级 · {dayLabel(t.createdAt)} {fmtTime(t.createdAt)}{t.retryCount > 0 ? ` · 返工 ${t.retryCount} 次` : ""}</span>
+                        {t.dependsOnId ? (
+                          <span className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11.5px] font-semibold ${t.dependsOnDone ? "bg-[var(--success-soft)] text-[var(--success)]" : "bg-[var(--warn-soft)] text-[var(--warn)]"}`}>
+                            {t.dependsOnDone ? "✓ 前置已完成" : `⛓ 等【${t.dependsOnTitle ?? "前置任务"}】`}
+                          </span>
+                        ) : t.taskStatus !== "已完成" && (t.taskStage ?? "") === "待执行" ? (
+                          <span className="mt-1 inline-block rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11.5px] font-semibold text-[var(--accent)]">⚡ 可并行开工</span>
+                        ) : null}
                       </span>
                       {assignee && <Avatar id={assignee.id} size={28} presence={props.presenceOf(assignee.id)} />}
                       <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[12px] font-semibold">{t.taskStage ?? t.taskStatus}</span>
@@ -2095,7 +2351,7 @@ function WorkbenchPanel(props: {
       {props.view === "board" && (
         <>
           <h2 className="text-[17px] font-bold">任务看板</h2>
-          <p className="mt-0.5 text-sm text-[var(--dim)]">共 {stats.tasks} 张 · 进行中 {stats.openTasks} · 已完成 {stats.doneTasks} · 完成率 {stats.completionRate}%{props.hasMore ? "（卡片只显示已加载的）" : ""}</p>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">共 {stats.tasks} 张 · 进行中 {stats.openTasks} · 已完成 {stats.doneTasks} · 完成率 {stats.completionRate}% · 阻塞 {stats.blockedTasks} · 可开工 {stats.readyTasks}{props.hasMore ? "（卡片只显示已加载的）" : ""}</p>
           <div className="mt-4 overflow-x-auto pb-2" aria-label="看板列，可横向滑动">
             <div className="flex min-w-[620px] gap-3">
               {STAGES.map((stage) => {
@@ -2113,7 +2369,10 @@ function WorkbenchPanel(props: {
                         <button key={t.id} type="button" aria-label={`定位任务卡：${t.taskTitle ?? ""}`} onClick={() => props.onJump(t.id)}
                           className="rounded-2xl bg-[var(--surface)] p-3 text-left shadow-sm ring-1 ring-[var(--border)]">
                           <span className="line-clamp-3 text-[13.5px] leading-snug font-semibold">{t.taskTitle}</span>
-                          <span className="mt-1.5 block text-[12px] text-[var(--faint)]">{t.taskAssignee} · {t.taskPriority}优先级</span>
+                          <span className="mt-1.5 block text-[12px] text-[var(--faint)]">{t.taskAssignee} · {t.taskPriority}优先级{t.retryCount > 0 ? ` · 返工${t.retryCount}` : ""}</span>
+                          {t.dependsOnId && !t.dependsOnDone && (
+                            <span className="mt-1 inline-block rounded-full bg-[var(--warn-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--warn)]">⛓ 阻塞中</span>
+                          )}
                         </button>
                       ))}
                     </div>
@@ -2133,6 +2392,21 @@ function WorkbenchPanel(props: {
         <>
           <h2 className="text-[17px] font-bold">运行轨迹</h2>
           <p className="mt-0.5 text-sm text-[var(--dim)]">每次调度决策、派卡、交接、送审、完成都记一条。点带任务的轨迹可定位。</p>
+          {props.traces.length > 0 && (
+            <div className="card-shadow mt-3 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]" aria-label="轨迹类型分布">
+              <p className="text-[13px] font-semibold text-[var(--faint)]">最近 {props.traces.length} 条轨迹分布</p>
+              <ul className="mt-2.5 flex flex-col gap-2">
+                {Object.entries(props.traces.reduce<Record<string, number>>((acc, t) => { acc[t.kind] = (acc[t.kind] ?? 0) + 1; return acc; }, {}))
+                  .sort((a, b) => b[1] - a[1]).slice(0, 6).map(([kind, n]) => (
+                    <li key={kind} className="flex items-center gap-2.5 text-[13px]">
+                      <span className="w-20 shrink-0 truncate font-medium">{TRACE_LABEL[kind] ?? kind}</span>
+                      <Bar value={n} max={props.traces.length} />
+                      <span className="w-8 shrink-0 text-right text-[var(--faint)]">{n}</span>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          )}
           <div className="mt-3 flex flex-wrap gap-1.5" aria-label="按成员筛选轨迹">
             <button type="button" aria-label="轨迹筛选：全部成员" aria-pressed={props.traceFilter === "all"} onClick={() => props.setTraceFilter("all")}
               className={`rounded-full px-3.5 py-1.5 text-sm font-medium ${props.traceFilter === "all" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface)] ring-1 ring-[var(--border)]"}`}>全部</button>
@@ -2172,10 +2446,35 @@ function WorkbenchPanel(props: {
         <>
           <h2 className="text-[17px] font-bold">数据概览</h2>
           <p className="mt-0.5 text-sm text-[var(--dim)]">{props.goal ? `当前目标：${props.goal}` : "还没定当前目标"}</p>
-          <div className="mt-4 grid grid-cols-3 gap-2">
+          <div className="card-shadow mt-4 flex items-center gap-4 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]">
+            <span className="relative h-[92px] w-[92px] shrink-0" role="img" aria-label={`任务完成率 ${stats.completionRate}%`}>
+              <svg viewBox="0 0 92 92" className="h-full w-full -rotate-90">
+                <defs>
+                  <linearGradient id="ring-grad" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stopColor="#2f5bff" /><stop offset="55%" stopColor="#7c3aed" /><stop offset="100%" stopColor="#d946ef" />
+                  </linearGradient>
+                </defs>
+                <circle cx="46" cy="46" r="40" fill="none" stroke="var(--surface-3)" strokeWidth="9" />
+                <circle cx="46" cy="46" r="40" fill="none" stroke="url(#ring-grad)" strokeWidth="9" strokeLinecap="round"
+                  strokeDasharray={2 * Math.PI * 40} strokeDashoffset={2 * Math.PI * 40 * (1 - stats.completionRate / 100)}
+                  style={{ transition: "stroke-dashoffset .6s cubic-bezier(.22,1,.36,1)" }} />
+              </svg>
+              <span className="absolute inset-0 flex flex-col items-center justify-center">
+                <span className="grad-text text-[22px] leading-none font-extrabold">{stats.completionRate}%</span>
+                <span className="mt-1 text-[10.5px] text-[var(--faint)]">完成率</span>
+              </span>
+            </span>
+            <div className="grid min-w-0 flex-1 grid-cols-2 gap-2 text-center">
+              <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-2.5"><p className="text-lg leading-none font-bold">{stats.readyTasks}</p><p className="mt-1 text-[11.5px] text-[var(--faint)]">⚡ 可开工</p></div>
+              <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-2.5"><p className="text-lg leading-none font-bold text-[var(--warn)]">{stats.blockedTasks}</p><p className="mt-1 text-[11.5px] text-[var(--faint)]">⛓ 依赖阻塞</p></div>
+              <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-2.5"><p className="text-lg leading-none font-bold">{stats.memoryCount}</p><p className="mt-1 text-[11.5px] text-[var(--faint)]">🧠 团队记忆</p></div>
+              <div className="rounded-2xl bg-[var(--surface-2)] px-2 py-2.5"><p className="text-lg leading-none font-bold">{stats.retryTotal}</p><p className="mt-1 text-[11.5px] text-[var(--faint)]">↩ 返工/回滚</p></div>
+            </div>
+          </div>
+          <div className="mt-3 grid grid-cols-3 gap-2">
             <div className="rounded-3xl bg-[var(--surface)] p-4 text-center shadow-sm ring-1 ring-[var(--border)]">
-              <p className="text-[26px] leading-none font-bold text-[var(--accent)]">{stats.completionRate}%</p>
-              <p className="mt-1.5 text-[12.5px] text-[var(--faint)]">任务完成率</p>
+              <p className="text-[26px] leading-none font-bold text-[var(--accent)]">{stats.doneTasks}/{stats.tasks}</p>
+              <p className="mt-1.5 text-[12.5px] text-[var(--faint)]">已完成任务</p>
             </div>
             <div className="rounded-3xl bg-[var(--surface)] p-4 text-center shadow-sm ring-1 ring-[var(--border)]">
               <p className="text-[26px] leading-none font-bold">{stats.openTasks}</p>
@@ -2228,6 +2527,15 @@ function WorkbenchPanel(props: {
             })}
           </ul>
 
+          <div className="card-shadow mt-3 flex items-center gap-3 rounded-3xl bg-[var(--surface)] p-4 ring-1 ring-[var(--border)]">
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">🧠 团队记忆 {props.memories.length} 条</p>
+              <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--faint)]">
+                {props.memories[0] ? `${props.memories[0].pinned ? "📌 " : ""}${props.memories[0].content}` : "还没有记忆，沉淀偏好和验收标准后全员回复都会遵守。"}
+              </p>
+            </div>
+            <button type="button" onClick={props.onMemory} className="grad-bg pop-shadow shrink-0 rounded-full px-4 py-2.5 font-semibold text-white">管理记忆</button>
+          </div>
           <div className="mt-3 flex items-center gap-3 rounded-3xl bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]">
             <div className="min-w-0 flex-1">
               <p className="font-semibold">成员登录接入 {props.loggedCount}/5</p>
@@ -2379,7 +2687,7 @@ function PendingRow({ item }: { item: Pending }) {
   return (
     <div className="flex justify-end gap-2.5 opacity-70">
       <div className="max-w-[78%]">
-        <div className="rounded-3xl rounded-br-lg bg-[var(--user-bubble)] px-4 py-3 text-[16.5px] leading-relaxed break-words whitespace-pre-wrap">
+        <div className="pop-shadow rounded-3xl rounded-br-lg px-4 py-3 text-[16.5px] leading-relaxed break-words whitespace-pre-wrap text-white" style={{ background: "var(--user-bubble)" }}>
           {item.text}
         </div>
         <p className="mt-1 text-right text-[12px] text-[var(--faint)]">发送中…</p>
@@ -2399,6 +2707,8 @@ const MessageRow = memo(function MessageRow({
   onComplete,
   onAdvance,
   onReview,
+  onReject,
+  onRollback,
   onHandoff,
   onMember,
   roleLabel,
@@ -2412,6 +2722,8 @@ const MessageRow = memo(function MessageRow({
   onComplete: (messageId: number) => void;
   onAdvance: (messageId: number) => void;
   onReview: (messageId: number) => void;
+  onReject: (messageId: number) => void;
+  onRollback: (messageId: number) => void;
   onHandoff: (messageId: number) => void;
   onMember: (memberId: string) => void;
   roleLabel?: string;
@@ -2437,11 +2749,19 @@ const MessageRow = memo(function MessageRow({
     const thisBusy = busyTaskId === msg.id;
     return (
       <div className="flex justify-end gap-2.5">
-        <div className="w-[85%] max-w-md rounded-3xl rounded-br-lg bg-[var(--surface)] p-4 shadow-sm ring-1 ring-[var(--border)]">
+        <div className="card-shadow w-[88%] max-w-md overflow-hidden rounded-3xl rounded-br-lg bg-[var(--surface)] ring-1 ring-[var(--border)]">
+          <div aria-hidden className="grad-bg h-1.5" />
+          <div className="p-4">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--accent)]">
+            <span className="grad-bg rounded-full px-2.5 py-0.5 text-[12px] font-semibold text-white">
               任务卡
             </span>
+            {msg.retryCount > 0 && (
+              <span className="rounded-full bg-[var(--surface-3)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--dim)]">↩ 返工 {msg.retryCount} 次</span>
+            )}
+            {msg.dependsOnId && !msg.dependsOnDone && msg.taskStatus !== "已完成" && (
+              <span className="rounded-full bg-[var(--warn-soft)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--warn)]">⛓ 依赖阻塞</span>
+            )}
             <span
               className={`rounded-full px-2.5 py-0.5 text-[12px] font-semibold ${
                 msg.taskPriority === "高"
@@ -2508,6 +2828,11 @@ const MessageRow = memo(function MessageRow({
               {msg.taskExpectedOutput}
             </p>
           )}
+          {msg.dependsOnId && (
+            <p className={`mt-2 rounded-xl px-3 py-2 text-[13px] leading-relaxed ${msg.dependsOnDone ? "bg-[var(--success-soft)] text-[var(--success)]" : "bg-[var(--warn-soft)] text-[var(--warn)]"}`}>
+              {msg.dependsOnDone ? "✓ 前置任务已完成，可以开工" : `⛓ 等前置【${msg.dependsOnTitle ?? "任务"}】完成后才能开工`}
+            </p>
+          )}
           <p className="mt-3 flex items-center gap-1.5 text-[13.5px] text-[var(--faint)]">
             派给
             {assignee ? (
@@ -2538,19 +2863,43 @@ const MessageRow = memo(function MessageRow({
             <div className="mt-3 flex flex-wrap gap-2">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || (!!msg.dependsOnId && !msg.dependsOnDone)}
                 aria-label={`推进任务阶段：${msg.taskTitle ?? ""}`}
                 onClick={() => onAdvance(msg.id)}
-                className="min-w-[30%] flex-1 rounded-full bg-[var(--accent)] py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                className="grad-bg min-w-[30%] flex-1 rounded-full py-2 text-sm font-semibold text-white disabled:opacity-50"
               >
                 {thisBusy
                   ? "处理中…"
-                  : msg.taskStage === "待执行"
-                    ? "开始执行"
-                    : msg.taskStage === "审查中"
-                      ? "审批通过·完成"
-                      : "推进到审查"}
+                  : msg.dependsOnId && !msg.dependsOnDone
+                    ? "等前置完成"
+                    : msg.taskStage === "待执行"
+                      ? "开始执行"
+                      : msg.taskStage === "审查中"
+                        ? "审批通过·完成"
+                        : "推进到审查"}
               </button>
+              {msg.taskStage === "审查中" && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`审批不通过，打回返工：${msg.taskTitle ?? ""}`}
+                  onClick={() => onReject(msg.id)}
+                  className="min-w-[30%] flex-1 rounded-full bg-[var(--danger)] py-2 text-sm font-semibold text-white disabled:opacity-50"
+                >
+                  打回返工
+                </button>
+              )}
+              {msg.taskStage !== "待执行" && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`回滚任务到上一阶段：${msg.taskTitle ?? ""}`}
+                  onClick={() => onRollback(msg.id)}
+                  className="min-w-[30%] flex-1 rounded-full bg-[var(--surface-3)] py-2 text-sm font-medium disabled:opacity-50"
+                >
+                  ↩ 回退一阶段
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy}
@@ -2591,6 +2940,7 @@ const MessageRow = memo(function MessageRow({
               </button>
             </div>
           )}
+          </div>
         </div>
         <Avatar id="gao" size={40} presence="online" />
       </div>
@@ -2601,7 +2951,7 @@ const MessageRow = memo(function MessageRow({
     return (
       <div className="flex justify-end gap-2.5">
         <div className="max-w-[78%]">
-          <div className="rounded-3xl rounded-br-lg bg-[var(--user-bubble)] px-4 py-3 text-[16.5px] leading-relaxed break-words whitespace-pre-wrap">
+          <div className="pop-shadow rounded-3xl rounded-br-lg px-4 py-3 text-[16.5px] leading-relaxed break-words whitespace-pre-wrap text-white" style={{ background: "var(--user-bubble)" }}>
             {msg.text}
           </div>
           {!grouped && (
@@ -2656,7 +3006,7 @@ const MessageRow = memo(function MessageRow({
           </p>
         )}
         <div
-          className={`rounded-3xl rounded-tl-lg bg-[var(--surface-2)] px-4 py-3 text-[16.5px] leading-relaxed break-words whitespace-pre-wrap ${
+          className={`card-shadow rounded-3xl rounded-tl-lg bg-[var(--surface)] px-4 py-3 text-[16.5px] leading-relaxed break-words whitespace-pre-wrap ring-1 ring-[var(--border)] ${
             grouped ? "" : "mt-1"
           }`}
         >

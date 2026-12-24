@@ -44,3 +44,12 @@ external source. Differentiation: phone-first Chinese chat workbench with
 chat/workflow/board/trace/overview views, one-click template split instead of
 hand-built canvas, login panel + review gate + handoff chain. Members other
 than Muse 秘书pp still reply in role, not direct account connections.
+
+Deep optimization round (2026-12-24, v2): task dependencies (LangGraph edges,
+blocked/ready computation, parallel start with limit), intent routing +
+load-aware auto-assign (AutoGen speaker selection), shared/per-member memory
+injected into reply prompts + secretary distillation (CrewAI memory),
+approval reject/rollback with retry counts (human-in-the-loop), expanded +
+user-saved custom templates, export/import v2 (memories, custom templates,
+dependency id remapping). All derive from the artifact's own tables; no new
+external source. Members still reply in role, not direct account connections.

@@ -11,6 +11,10 @@ export const messages = sqliteTable("messages", {
   taskExpectedOutput: text("task_expected_output"),
   taskPriority: text("task_priority", { enum: ["高", "中", "低"] }).notNull().default("中"),
   taskStage: text("task_stage", { enum: ["待执行", "执行中", "审查中", "已完成"] }),
+  // Task dependency (LangGraph edge): this card cannot start until the
+  // dependency card is 已完成. Null = no dependency, can run in parallel.
+  dependsOnId: integer("depends_on_id"),
+  retryCount: integer("retry_count").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -30,6 +34,7 @@ export const settings = sqliteTable("settings", {
   // how many bounded rounds a full discussion runs.
   maxRounds: integer("max_rounds").notNull().default(6),
   discussionRounds: integer("discussion_rounds").notNull().default(1),
+  parallelLimit: integer("parallel_limit").notNull().default(3),
 });
 
 // User-editable member persona (CrewAI role/goal + speaking style). Absent row
@@ -50,7 +55,7 @@ export const memberConfigs = sqliteTable("member_configs", {
 export const traces = sqliteTable("traces", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   kind: text("kind", {
-    enum: ["dispatch", "decision", "handoff", "review", "complete", "advance", "goal", "template", "config", "system", "import", "summary"],
+    enum: ["dispatch", "decision", "handoff", "review", "complete", "advance", "goal", "template", "config", "system", "import", "summary", "memory", "rollback", "parallel", "route"],
   }).notNull(),
   memberId: text("member_id").notNull().default("system"),
   title: text("title").notNull(),
@@ -73,4 +78,24 @@ export const connections = sqliteTable("connections", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+// Shared / per-member memory (CrewAI memory): pinned facts injected into
+// every agent reply prompt so context survives across sends.
+export const memories = sqliteTable("memories", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  memberId: text("member_id").notNull().default("shared"),
+  content: text("content").notNull(),
+  pinned: integer("pinned", { mode: "boolean" }).notNull().default(false),
+  source: text("source").notNull().default("manual"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// User-saved task templates (cards_json: [{step,assigneeId,detail,expectedOutput,priority}]).
+export const customTemplates = sqliteTable("custom_templates", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  cardsJson: text("cards_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

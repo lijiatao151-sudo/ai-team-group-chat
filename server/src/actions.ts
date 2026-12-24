@@ -85,6 +85,30 @@ export const TEMPLATES = [
     { step: "体验验收", assigneeId: "antigravity", detail: "看还原度、视角和观感，逐项打分", expectedOutput: "验收清单：通过/待改 + 分数", priority: "中" },
     { step: "审查", assigneeId: "deepseek", detail: "查性能、穿模和明显错误", expectedOutput: "审查结论：问题清单", priority: "中" },
   ]},
+  { id: "bugfix", name: "修 Bug", desc: "复现→定位→修复→回归审查", cards: [
+    { step: "复现", assigneeId: "deepseek", detail: "复现问题、缩小范围、列出触发条件", expectedOutput: "复现步骤 + 影响范围", priority: "高" },
+    { step: "定位", assigneeId: "codex", detail: "定位根因，不要只改表面症状", expectedOutput: "根因说明 + 改法", priority: "高" },
+    { step: "修复", assigneeId: "codex", detail: "最小改动修复并自测", expectedOutput: "修复版本 + 自测结果", priority: "高" },
+    { step: "回归审查", assigneeId: "deepseek", detail: "查回归、边界和同类问题", expectedOutput: "审查结论：可否交付", priority: "中" },
+  ]},
+  { id: "game", name: "做游戏", desc: "玩法→原型→体验→审查", cards: [
+    { step: "玩法", assigneeId: "claude", detail: "定核心循环、胜负条件和一局时长", expectedOutput: "一页玩法说明", priority: "高" },
+    { step: "原型", assigneeId: "trae", detail: "先做能玩的最小原型", expectedOutput: "可玩原型 + 操作说明", priority: "高" },
+    { step: "体验", assigneeId: "antigravity", detail: "看手感、反馈和手机操作，逐项打分", expectedOutput: "体验清单：通过/待改", priority: "中" },
+    { step: "审查", assigneeId: "deepseek", detail: "查卡死、作弊路径和性能", expectedOutput: "审查结论：问题清单", priority: "中" },
+  ]},
+  { id: "analysis", name: "做分析", desc: "问题→数据→核对→结论", cards: [
+    { step: "定问题", assigneeId: "claude", detail: "把问题拆成可验证的指标", expectedOutput: "指标清单 + 判断标准", priority: "高" },
+    { step: "搜集", assigneeId: "trae", detail: "搜集数据并保留出处", expectedOutput: "数据清单（带出处）", priority: "高" },
+    { step: "核对", assigneeId: "deepseek", detail: "核对口径、异常值和矛盾处", expectedOutput: "核对结论：可信/存疑", priority: "中" },
+    { step: "成文", assigneeId: "claude", detail: "给出结论、依据和下一步", expectedOutput: "一页结论 + 依据", priority: "中" },
+  ]},
+  { id: "video", name: "做视频", desc: "脚本→画面→剪辑→审查", cards: [
+    { step: "脚本", assigneeId: "claude", detail: "定钩子、结构和逐段文案", expectedOutput: "完整脚本", priority: "高" },
+    { step: "画面", assigneeId: "antigravity", detail: "定画面风格、镜头和字幕样式", expectedOutput: "画面说明 + 素材清单", priority: "高" },
+    { step: "剪辑", assigneeId: "trae", detail: "按脚本剪出第一版", expectedOutput: "可看的第一版", priority: "中" },
+    { step: "审查", assigneeId: "deepseek", detail: "查节奏、事实和版权风险", expectedOutput: "审查结论：改法清单", priority: "中" },
+  ]},
   { id: "doc", name: "写文档", desc: "提纲→初稿→审查→润色", cards: [
     { step: "提纲", assigneeId: "claude", detail: "定结构和每节要写什么", expectedOutput: "提纲", priority: "高" },
     { step: "初稿", assigneeId: "trae", detail: "按提纲写出完整初稿", expectedOutput: "完整初稿", priority: "高" },
@@ -92,7 +116,7 @@ export const TEMPLATES = [
     { step: "润色", assigneeId: "antigravity", detail: "排版和可读性收尾", expectedOutput: "可交付的终稿", priority: "低" },
   ]},
 ] as const;
-export type TraceKind = "dispatch" | "decision" | "handoff" | "review" | "complete" | "advance" | "goal" | "template" | "config" | "system" | "import" | "summary";
+export type TraceKind = "dispatch" | "decision" | "handoff" | "review" | "complete" | "advance" | "goal" | "template" | "config" | "system" | "import" | "summary" | "memory" | "rollback" | "parallel" | "route";
 
 const AGENTS = MEMBERS.filter((m) => m.id !== "gao");
 // Members the user signs in with their own accounts. Muse 秘书pp is Muse
@@ -112,6 +136,10 @@ const messageSchema = z.object({
   taskExpectedOutput: z.string().nullable(),
   taskPriority: z.enum(["高", "中", "低"]),
   taskStage: z.enum(TASK_STAGES).nullable(),
+  dependsOnId: z.number().nullable(),
+  dependsOnTitle: z.string().nullable(),
+  dependsOnDone: z.boolean(),
+  retryCount: z.number(),
   createdAt: z.string(),
 });
 
@@ -132,6 +160,15 @@ const stateResponse = z.object({
   hasMoreBefore: z.boolean(),
   maxRounds: z.number(),
   discussionRounds: z.number(),
+  parallelLimit: z.number(),
+  memories: z.array(z.object({
+    id: z.number(), memberId: z.string(), content: z.string(),
+    pinned: z.boolean(), source: z.string(), createdAt: z.string(),
+  })),
+  customTemplates: z.array(z.object({
+    id: z.number(), name: z.string(), description: z.string(), cardCount: z.number(),
+    steps: z.array(z.string()),
+  })),
   memberConfigs: z.array(z.object({
     memberId: z.string(), role: z.string(), goal: z.string(), skills: z.string(),
     style: z.string(), customized: z.boolean(),
@@ -152,11 +189,16 @@ const stateResponse = z.object({
     completionRate: z.number(),
     avgTaskAgeHours: z.number(),
     openAvgAgeHours: z.number(),
+    blockedTasks: z.number(),
+    readyTasks: z.number(),
+    retryTotal: z.number(),
+    memoryCount: z.number(),
   }),
 });
 
 type Row = typeof schema.messages.$inferSelect;
-const toMsg = (r: Row) => ({
+type DepInfo = { title: string | null; done: boolean };
+const toMsg = (r: Row, deps?: Map<number, DepInfo>) => ({
   id: r.id,
   senderId: r.senderId,
   kind: r.kind,
@@ -168,6 +210,10 @@ const toMsg = (r: Row) => ({
   taskPriority: r.taskPriority,
   // Legacy tasks predate stages; derive from status so they never render blank.
   taskStage: r.taskStage ?? (r.kind === "task" ? (r.taskStatus === "已完成" ? "已完成" : "执行中") : null),
+  dependsOnId: r.dependsOnId ?? null,
+  dependsOnTitle: r.dependsOnId ? (deps?.get(r.dependsOnId)?.title ?? null) : null,
+  dependsOnDone: r.dependsOnId ? (deps?.get(r.dependsOnId)?.done ?? false) : true,
+  retryCount: r.retryCount ?? 0,
   createdAt: r.createdAt.toISOString(),
 });
 
@@ -299,6 +345,13 @@ async function loadState(
     .where(sql`${schema.messages.kind} = 'task'`)
     .groupBy(schema.messages.taskAssignee);
 
+  const allTasks = await db.select({ id: schema.messages.id, taskTitle: schema.messages.taskTitle, taskStatus: schema.messages.taskStatus, taskStage: schema.messages.taskStage, dependsOnId: schema.messages.dependsOnId, retryCount: schema.messages.retryCount })
+    .from(schema.messages).where(sql`${schema.messages.kind} = 'task'`);
+  const depMap = new Map<number, DepInfo>(allTasks.map((t) => [t.id, { title: t.taskTitle, done: t.taskStatus === "已完成" }]));
+  const blockedTasks = allTasks.filter((t) => t.taskStatus !== "已完成" && t.dependsOnId && !depMap.get(t.dependsOnId)?.done).length;
+  const readyTasks = allTasks.filter((t) => t.taskStatus !== "已完成" && (t.taskStage ?? "执行中") === "待执行" && (!t.dependsOnId || depMap.get(t.dependsOnId)?.done)).length;
+  const memoryRows = await db.select().from(schema.memories).orderBy(desc(schema.memories.pinned), desc(schema.memories.id)).limit(60);
+  const customRows = await db.select().from(schema.customTemplates).orderBy(desc(schema.customTemplates.id)).limit(30);
   const configRows = await db.select().from(schema.memberConfigs);
   const traceRows = await db.select().from(schema.traces).orderBy(desc(schema.traces.id)).limit(120);
   const taskDates = await db.select({ createdAt: schema.messages.createdAt, taskStatus: schema.messages.taskStatus })
@@ -308,11 +361,18 @@ async function loadState(
   const openDates = taskDates.filter((t) => t.taskStatus !== "已完成");
   const round1 = (n: number) => Math.round(n * 10) / 10;
   return {
-    messages: rows.map(toMsg),
+    messages: rows.map((r) => toMsg(r, depMap)),
     goal: s?.goal ?? "",
     dispatchMode: s?.dispatchMode ?? "secretary",
     maxRounds: s?.maxRounds ?? 6,
     discussionRounds: s?.discussionRounds ?? 1,
+    parallelLimit: s?.parallelLimit ?? 3,
+    memories: memoryRows.map((m) => ({ id: m.id, memberId: m.memberId, content: m.content, pinned: m.pinned, source: m.source, createdAt: m.createdAt.toISOString() })),
+    customTemplates: customRows.map((t) => {
+      let steps: string[] = [];
+      try { const cards = JSON.parse(t.cardsJson) as { step?: string }[]; steps = cards.map((c) => c.step ?? "任务"); } catch { steps = []; }
+      return { id: t.id, name: t.name, description: t.description, cardCount: steps.length, steps };
+    }),
     memberConfigs: AGENTS.map((m) => {
       const c = configRows.find((r) => r.memberId === m.id);
       return { memberId: m.id, role: c?.role ?? m.role, goal: c?.goal ?? m.goal, skills: c?.skills ?? m.skills, style: c?.style ?? "", customized: !!c };
@@ -336,6 +396,10 @@ async function loadState(
       completionRate: (statsRow?.tasks ?? 0) > 0 ? Math.round(((statsRow?.doneTasks ?? 0) / (statsRow?.tasks ?? 1)) * 100) : 0,
       avgTaskAgeHours: taskDates.length ? round1(taskDates.reduce((sum, t) => sum + ageH(t.createdAt), 0) / taskDates.length) : 0,
       openAvgAgeHours: openDates.length ? round1(openDates.reduce((sum, t) => sum + ageH(t.createdAt), 0) / openDates.length) : 0,
+      blockedTasks,
+      readyTasks,
+      retryTotal: allTasks.reduce((sum, t) => sum + (t.retryCount ?? 0), 0),
+      memoryCount: memoryRows.length,
     },
   };
 }
@@ -387,6 +451,10 @@ async function agentReplies(
     return `${m.name}：${label}`;
   }).join("；");
 
+  const memoryRows = await db.select().from(schema.memories).orderBy(desc(schema.memories.pinned), desc(schema.memories.id)).limit(24);
+  const memoryNote = memoryRows.length
+    ? memoryRows.map((m) => `- [${m.memberId === "shared" ? "团队共享" : (MEMBERS.find((x) => x.id === m.memberId)?.name ?? m.memberId)}${m.pinned ? "·置顶" : ""}] ${m.content}`).join("\n")
+    : "（暂无沉淀记忆）";
   const effective = await effectiveMembers(ctx);
   const enriched = responders.map((r) => effective.find((e) => e.id === r.id) ?? r);
   try {
@@ -398,6 +466,9 @@ async function agentReplies(
 ${enriched.map((r) => `- ${r.id}：${r.name}，${r.role}${r.goal ? `；目标：${r.goal}` : ""}${r.skills ? `；擅长：${r.skills}` : ""}${r.style ? `；发言风格：${r.style}` : ""}`).join("\n")}
 
 当前目标：${setting?.goal || "还没定"}
+
+团队记忆（跨对话共享上下文，回复时要遵守，不要与之矛盾）：
+${memoryNote}
 接入状态：Muse 秘书pp 已接入并负责转派；${accessNote}。除秘书外，不要声称自己已经直连外部账号执行了操作；派活先确认接单和第一步，真实执行结果由秘书转派后回贴。
 
 群里最近的对话与群主的新消息：
@@ -431,6 +502,50 @@ async function insertReplies(ctx: Ctx, replies: { senderId: string; text: string
   for (const reply of replies) {
     await db.insert(schema.messages).values({ senderId: reply.senderId, kind: "agent", text: reply.text });
   }
+}
+
+// Intent routing (AutoGen speaker selection, sharpened): in secretary mode a
+// message about 界面/审查/代码… goes straight to that specialist instead of
+// always landing on the secretary.
+const INTENT_RULES: { memberId: string; label: string; keywords: string[] }[] = [
+  { memberId: "antigravity", label: "界面体验", keywords: ["界面", "ui", "视觉", "好看", "布局", "配色", "体验", "还原", "外观", "动效", "动画"] },
+  { memberId: "deepseek", label: "审查风险", keywords: ["审查", "检查", "风险", "漏洞", "挑刺", "评审", "靠谱吗", "有没有问题", "边界"] },
+  { memberId: "codex", label: "工程实现", keywords: ["代码", "bug", "报错", "实现", "开发", "修一下", "测试", "编译", "接口", "数据库"] },
+  { memberId: "claude", label: "方案文案", keywords: ["方案", "架构", "文案", "写一", "文档", "提纲", "结构", "思路", "总结成"] },
+  { memberId: "trae", label: "全栈原型", keywords: ["全栈", "原型", "联调", "前后端", "快速做", "最小版本", "mvp"] },
+];
+function routeIntent(text: string) {
+  const lower = text.toLowerCase();
+  let best: { memberId: string; label: string; hits: number } | null = null;
+  for (const rule of INTENT_RULES) {
+    const hits = rule.keywords.filter((k) => lower.includes(k)).length;
+    if (hits > 0 && (!best || hits > best.hits)) best = { memberId: rule.memberId, label: rule.label, hits };
+  }
+  return best;
+}
+async function pickAssignee(ctx: Ctx, text: string) {
+  const routed = routeIntent(text);
+  const db = ctx.db<typeof schema>();
+  const openRows = await db.select({ name: schema.messages.taskAssignee, n: sql<number>`count(*)` })
+    .from(schema.messages)
+    .where(sql`${schema.messages.kind} = 'task' and ${schema.messages.taskStatus} = '进行中'`)
+    .groupBy(schema.messages.taskAssignee);
+  const load = (name: string) => openRows.find((r) => r.name === name)?.n ?? 0;
+  if (routed) {
+    const member = AGENTS.find((a) => a.id === routed.memberId);
+    if (member) return { member, reason: `按「${routed.label}」意图匹配（手头 ${load(member.name)} 张）` };
+  }
+  const pool = AGENTS.filter((a) => a.id !== "muse");
+  const member = [...pool].sort((a, b) => load(a.name) - load(b.name))[0] ?? AGENTS[0];
+  return { member, reason: `无明确意图，派给手头最空的成员（${member ? load(member.name) : 0} 张）` };
+}
+async function dependencyBlock(ctx: Ctx, task: Row): Promise<string | null> {
+  if (!task.dependsOnId) return null;
+  const db = ctx.db<typeof schema>();
+  const [dep] = await db.select().from(schema.messages).where(eq(schema.messages.id, task.dependsOnId));
+  if (!dep) return null;
+  if (dep.taskStatus === "已完成") return null;
+  return `这张卡依赖【${dep.taskTitle ?? "前置任务"}】，它还没完成（${dep.taskStage ?? "进行中"}），先推进前置卡`;
 }
 
 export const Actions = {
@@ -483,7 +598,14 @@ export const Actions = {
             ...AGENTS.filter((a) => a.id === "muse"),
           ];
         } else {
-          responders = AGENTS.filter((a) => a.id === "muse");
+          const routed = routeIntent(args.text);
+          const specialist = routed ? AGENTS.find((a) => a.id === routed.memberId) : undefined;
+          if (routed && specialist) {
+            responders = [specialist];
+            await addTrace(ctx, "route", specialist.id, `智能路由：${routed.label} → ${specialist.name}`, `群主说：${args.text.slice(0, 60)}`);
+          } else {
+            responders = AGENTS.filter((a) => a.id === "muse");
+          }
         }
       }
 
@@ -585,13 +707,26 @@ export const Actions = {
       detail: z.string().trim().max(1000).default(""),
       expectedOutput: z.string().trim().max(300).default(""),
       priority: z.enum(["高", "中", "低"]).default("中"),
+      dependsOnId: z.number().int().positive().nullable().default(null),
     }),
     response: stateResponse,
     async handler(ctx, args) {
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
-      const assignee = AGENTS.find((a) => a.id === args.assigneeId);
+      let assignee = AGENTS.find((a) => a.id === args.assigneeId);
+      let autoReason = "";
+      if (!assignee && args.assigneeId === "auto") {
+        const picked = await pickAssignee(ctx, `${args.title} ${args.detail}`);
+        assignee = picked.member;
+        autoReason = picked.reason;
+      }
       if (!assignee) throw new Error("派活对象不存在，重新选一位成员");
+      let depTitle = "";
+      if (args.dependsOnId) {
+        const [dep] = await db.select().from(schema.messages).where(eq(schema.messages.id, args.dependsOnId));
+        if (!dep || dep.kind !== "task") throw new Error("依赖的任务卡不存在，重新选");
+        depTitle = dep.taskTitle ?? "";
+      }
       const [cardRow] = await db.insert(schema.messages).values({
         senderId: "gao",
         kind: "task",
@@ -602,8 +737,13 @@ export const Actions = {
         taskExpectedOutput: args.expectedOutput || null,
         taskPriority: args.priority,
         taskStage: "待执行",
+        dependsOnId: args.dependsOnId,
       }).returning({ id: schema.messages.id });
-      await addTrace(ctx, "dispatch", assignee.id, `派卡：${args.title}`, `派给 ${assignee.name} · ${args.priority}优先级${args.expectedOutput ? ` · 预期：${args.expectedOutput}` : ""}`, cardRow?.id ?? null);
+      if (autoReason) {
+        await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `秘书智能派活：【${args.title}】→ ${assignee.name}（${autoReason}）${depTitle ? ` · 依赖【${depTitle}】完成后开工` : ""}` });
+        await addTrace(ctx, "route", assignee.id, `智能派活：${args.title} → ${assignee.name}`, autoReason, cardRow?.id ?? null);
+      }
+      await addTrace(ctx, "dispatch", assignee.id, `派卡：${args.title}`, `派给 ${assignee.name} · ${args.priority}优先级${depTitle ? ` · 依赖【${depTitle}】` : " · 无依赖可并行"}${args.expectedOutput ? ` · 预期：${args.expectedOutput}` : ""}`, cardRow?.id ?? null);
       const replies = await agentReplies(
         ctx,
         [assignee],
@@ -619,7 +759,7 @@ export const Actions = {
     description: "对任务卡汇报进度、推进阶段、送审到审查席或标记完成，相关成员在群里回贴。",
     request: z.object({
       messageId: z.number().int().positive(),
-      action: z.enum(["report", "complete", "advance", "review"]),
+      action: z.enum(["report", "complete", "advance", "review", "reject", "rollback"]),
     }),
     response: stateResponse,
     async handler(ctx, args) {
@@ -632,7 +772,28 @@ export const Actions = {
         task.taskStage ?? (task.taskStatus === "已完成" ? "已完成" : "执行中");
       const taskDesc = `任务卡【${task.taskTitle}】（负责人 ${assignee.name}，优先级 ${task.taskPriority}，阶段 ${stage}）${task.text ? `，说明：${task.text}` : ""}${task.taskExpectedOutput ? `，预期产出：${task.taskExpectedOutput}` : ""}`;
 
-      if (args.action === "report") {
+      if (args.action === "reject" || args.action === "rollback") {
+        const target: TaskStage = args.action === "reject" ? "执行中" : (TASK_STAGES[Math.max(TASK_STAGES.indexOf(stage) - 1, 0)] ?? "待执行");
+        if (args.action === "reject" && stage !== "审查中") throw new Error("只有审查中的卡才能打回返工");
+        if (args.action === "rollback" && stage === "待执行") throw new Error("这张卡还没开始，没法再回退");
+        await db.update(schema.messages)
+          .set({ taskStage: target, taskStatus: "进行中", retryCount: (task.retryCount ?? 0) + 1 })
+          .where(eq(schema.messages.id, args.messageId));
+        await db.insert(schema.messages).values({
+          senderId: "system", kind: "system",
+          text: args.action === "reject"
+            ? `审批未通过：任务【${task.taskTitle}】被打回返工（审查中 → 执行中，第 ${(task.retryCount ?? 0) + 1} 次返工），负责人 ${assignee.name} 请按审查意见改。`
+            : `任务【${task.taskTitle}】已回滚：${stage} → ${target}（第 ${(task.retryCount ?? 0) + 1} 次回退），重新推进。`,
+        });
+        await addTrace(ctx, "rollback", assignee.id,
+          `${args.action === "reject" ? "打回返工" : "回滚"}：${task.taskTitle}`,
+          `${stage} → ${target} · 第 ${(task.retryCount ?? 0) + 1} 次`, task.id);
+        const replies = await agentReplies(ctx, [assignee],
+          args.action === "reject"
+            ? `${taskDesc}审查没通过，被打回返工。请在群里确认，并说你先改哪几处、怎么避免再被打回。`
+            : `${taskDesc}刚被群主回滚到「${target}」。请在群里确认，并说重新推进的第一步。`);
+        await insertReplies(ctx, replies);
+      } else if (args.action === "report") {
         const replies = await agentReplies(
           ctx,
           [assignee],
@@ -640,6 +801,8 @@ export const Actions = {
         );
         await insertReplies(ctx, replies);
       } else if (args.action === "review") {
+        const block = await dependencyBlock(ctx, task);
+        if (block) throw new Error(block);
         if (stage === "已完成") throw new Error("这张卡已经完成了，不用再送审");
         if (stage === "待执行") throw new Error("这张卡还没开始执行，先点「开始执行」再送审");
         if (stage === "审查中") throw new Error("这张卡已经在审查中了");
@@ -668,6 +831,8 @@ export const Actions = {
             : (TASK_STAGES[Math.min(TASK_STAGES.indexOf(stage) + 1, TASK_STAGES.length - 1)] ??
               "已完成");
         if (stage === "已完成") throw new Error("这张卡已经完成了");
+        const block = await dependencyBlock(ctx, task);
+        if (block) throw new Error(block);
         await db
           .update(schema.messages)
           .set({
@@ -801,10 +966,11 @@ export const Actions = {
             priority: "中",
           },
         ];
+        let prevId: number | null = null;
         for (const card of sop) {
           const assignee = AGENTS.find((a) => a.id === card.assigneeId);
           if (!assignee) continue;
-          await db.insert(schema.messages).values({
+          const [row]: { id: number }[] = await db.insert(schema.messages).values({
             senderId: "gao",
             kind: "task",
             text: card.detail,
@@ -814,7 +980,9 @@ export const Actions = {
             taskExpectedOutput: card.expectedOutput,
             taskPriority: card.priority,
             taskStage: "待执行",
-          });
+            dependsOnId: prevId,
+          }).returning({ id: schema.messages.id });
+          prevId = row?.id ?? prevId;
         }
         const muse = AGENTS.filter((a) => a.id === "muse");
         const replies = await agentReplies(
@@ -923,8 +1091,11 @@ export const Actions = {
       const byId = new Map<number, Row>();
       for (const r of [...rows, ...extra]) byId.set(r.id, r);
       const merged = [...byId.values()].sort((a, b) => b.id - a.id).slice(0, 50);
+      const depRows = await db.select({ id: schema.messages.id, taskTitle: schema.messages.taskTitle, taskStatus: schema.messages.taskStatus })
+        .from(schema.messages).where(sql`${schema.messages.kind} = 'task'`);
+      const depMap = new Map<number, DepInfo>(depRows.map((t) => [t.id, { title: t.taskTitle, done: t.taskStatus === "已完成" }]));
       return {
-        results: merged.map(toMsg),
+        results: merged.map((r) => toMsg(r, depMap)),
         total: Math.max(countRow?.total ?? 0, merged.length),
       };
     },
@@ -955,6 +1126,7 @@ export const Actions = {
       const facts = [
         `当前目标：${setting?.goal || "还没定"}`,
         `任务卡共 ${tasks.length} 张（最近 30 张内）：进行中 ${open.length}，已完成 ${done.length}`,
+        `依赖阻塞 ${open.filter((t) => t.dependsOnId && !tasks.find((x) => x.id === t.dependsOnId && x.taskStatus === "已完成")).length} 张 · 可立即开工 ${open.filter((t) => (t.taskStage ?? "执行中") === "待执行" && (!t.dependsOnId || tasks.find((x) => x.id === t.dependsOnId && x.taskStatus === "已完成"))).length} 张 · 累计返工/回滚 ${tasks.reduce((sum, t) => sum + (t.retryCount ?? 0), 0)} 次`, 
         ...open.map(
           (t) => `- 进行中【${t.taskTitle}】${t.taskAssignee}，阶段 ${t.taskStage ?? "执行中"}，${t.taskPriority}优先级`,
         ),
@@ -1052,22 +1224,39 @@ export const Actions = {
     response: stateResponse,
     async handler(ctx, args) {
       await ensureSeed(ctx);
-      const template = TEMPLATES.find((t) => t.id === args.templateId);
-      if (!template) throw new Error("模板不存在，重新选一个");
       const db = ctx.db<typeof schema>();
+      type Card = { step: string; assigneeId: string; detail: string; expectedOutput: string; priority: "高" | "中" | "低" };
+      let template: { name: string; desc: string; cards: readonly Card[] } | undefined =
+        TEMPLATES.find((t) => t.id === args.templateId);
+      if (!template && args.templateId.startsWith("custom:")) {
+        const cid = Number(args.templateId.slice(7));
+        const [row] = Number.isFinite(cid)
+          ? await db.select().from(schema.customTemplates).where(eq(schema.customTemplates.id, cid))
+          : [];
+        if (row) {
+          try {
+            const cards = JSON.parse(row.cardsJson) as Card[];
+            if (cards.length) template = { name: row.name, desc: row.description || cards.map((c) => c.step).join("→"), cards };
+          } catch { /* fall through */ }
+        }
+      }
+      if (!template) throw new Error("模板不存在，重新选一个");
       const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
       const topic = args.topic || setting?.goal || template.name;
       await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `已套用「${template.name}」模板：${topic}，拆成 ${template.cards.length} 张卡（${template.desc}）。` });
+      let prevId: number | null = null;
       for (const card of template.cards) {
         const assignee = AGENTS.find((a) => a.id === card.assigneeId);
         if (!assignee) continue;
-        const [row] = await db.insert(schema.messages).values({
+        const [row]: { id: number }[] = await db.insert(schema.messages).values({
           senderId: "gao", kind: "task",
           text: `${card.detail}。主题：${topic}`,
           taskTitle: `【${card.step}】${topic.slice(0, 40)}`,
           taskAssignee: assignee.name, taskStatus: "进行中",
           taskExpectedOutput: card.expectedOutput, taskPriority: card.priority, taskStage: "待执行",
+          dependsOnId: prevId,
         }).returning({ id: schema.messages.id });
+        prevId = row?.id ?? prevId;
         await addTrace(ctx, "dispatch", assignee.id, `模板派卡：【${card.step}】${topic.slice(0, 40)}`, `派给 ${assignee.name} · ${template.name}模板`, row?.id ?? null);
       }
       await addTrace(ctx, "template", "muse", `套用模板「${template.name}」`, topic);
@@ -1084,16 +1273,17 @@ export const Actions = {
     request: z.object({
       maxRounds: z.number().int().min(1).max(18),
       discussionRounds: z.number().int().min(1).max(3),
+      parallelLimit: z.number().int().min(1).max(8).default(3),
     }),
     response: stateResponse,
     async handler(ctx, args) {
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
       const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
-      await db.insert(schema.settings).values({ id: 1, goal: setting?.goal ?? "", seeded: true, maxRounds: args.maxRounds, discussionRounds: args.discussionRounds })
-        .onConflictDoUpdate({ target: schema.settings.id, set: { maxRounds: args.maxRounds, discussionRounds: args.discussionRounds } });
-      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `终止条件已更新：单次最多 ${args.maxRounds} 条回复 · 全员讨论 ${args.discussionRounds} 轮，到限自动停。` });
-      await addTrace(ctx, "config", "muse", "更新终止条件", `最多 ${args.maxRounds} 条 · 讨论 ${args.discussionRounds} 轮`);
+      await db.insert(schema.settings).values({ id: 1, goal: setting?.goal ?? "", seeded: true, maxRounds: args.maxRounds, discussionRounds: args.discussionRounds, parallelLimit: args.parallelLimit })
+        .onConflictDoUpdate({ target: schema.settings.id, set: { maxRounds: args.maxRounds, discussionRounds: args.discussionRounds, parallelLimit: args.parallelLimit } });
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `终止条件已更新：单次最多 ${args.maxRounds} 条回复 · 全员讨论 ${args.discussionRounds} 轮 · 并行开工上限 ${args.parallelLimit} 张，到限自动停。` });
+      await addTrace(ctx, "config", "muse", "更新终止条件", `最多 ${args.maxRounds} 条 · 讨论 ${args.discussionRounds} 轮 · 并行 ${args.parallelLimit} 张`);
       ctx.invalidateQueries();
       return loadState(ctx);
     },
@@ -1109,14 +1299,19 @@ export const Actions = {
       const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
       const all = await db.select().from(schema.messages).orderBy(schema.messages.id).limit(2000);
       const configs = await db.select().from(schema.memberConfigs);
+      const memoryRows = await db.select().from(schema.memories).orderBy(schema.memories.id).limit(200);
+      const customRows = await db.select().from(schema.customTemplates).orderBy(schema.customTemplates.id).limit(50);
       const traceRows = await db.select().from(schema.traces).orderBy(schema.traces.id).limit(500);
       const nameOf = (id: string) => MEMBERS.find((m) => m.id === id)?.name ?? "系统";
       const payload = {
-        app: "ai-team-group-chat", version: 1, exportedAt: new Date().toISOString(),
+        app: "ai-team-group-chat", version: 2, exportedAt: new Date().toISOString(),
         goal: setting?.goal ?? "", dispatchMode: setting?.dispatchMode ?? "secretary",
         maxRounds: setting?.maxRounds ?? 6, discussionRounds: setting?.discussionRounds ?? 1,
+        parallelLimit: setting?.parallelLimit ?? 3,
         memberConfigs: configs.map((c) => ({ memberId: c.memberId, role: c.role, goal: c.goal, skills: c.skills, style: c.style })),
-        messages: all.map((m) => ({ senderId: m.senderId, kind: m.kind, text: m.text, taskTitle: m.taskTitle, taskAssignee: m.taskAssignee, taskStatus: m.taskStatus, taskExpectedOutput: m.taskExpectedOutput, taskPriority: m.taskPriority, taskStage: m.taskStage, createdAt: m.createdAt.toISOString() })),
+        memories: memoryRows.map((m) => ({ memberId: m.memberId, content: m.content, pinned: m.pinned, source: m.source })),
+        customTemplates: customRows.map((t) => ({ name: t.name, description: t.description, cardsJson: t.cardsJson })),
+        messages: all.map((m) => ({ id: m.id, senderId: m.senderId, kind: m.kind, text: m.text, taskTitle: m.taskTitle, taskAssignee: m.taskAssignee, taskStatus: m.taskStatus, taskExpectedOutput: m.taskExpectedOutput, taskPriority: m.taskPriority, taskStage: m.taskStage, dependsOnId: m.dependsOnId, retryCount: m.retryCount, createdAt: m.createdAt.toISOString() })),
       };
       const tasks = all.filter((m) => m.kind === "task");
       const done = tasks.filter((m) => m.taskStatus === "已完成");
@@ -1128,6 +1323,8 @@ export const Actions = {
         `- 消息 ${all.length} 条 · 任务卡 ${tasks.length} 张（完成 ${done.length}，完成率 ${tasks.length ? Math.round((done.length / tasks.length) * 100) : 0}%）`,
         ``, `## 任务卡`, ``,
         ...(tasks.length ? tasks.map((t) => `- [${t.taskStatus === "已完成" ? "x" : " "}] ${t.taskTitle} · ${t.taskAssignee} · ${t.taskStage ?? ""} · ${t.taskPriority}优先级${t.taskExpectedOutput ? ` · 预期：${t.taskExpectedOutput}` : ""}`) : ["- 暂无任务卡"]),
+        ``, `## 团队记忆`, ``,
+        ...(memoryRows.length ? memoryRows.map((m) => `- [${m.memberId === "shared" ? "共享" : m.memberId}${m.pinned ? "·置顶" : ""}] ${m.content}`) : ["- 暂无记忆"]),
         ``, `## 运行轨迹`, ``,
         ...(traceRows.length ? traceRows.slice(-60).map((t) => `- ${t.createdAt.toLocaleString("zh-CN")} ${t.title}${t.detail ? `（${t.detail}）` : ""}`) : ["- 暂无轨迹"]),
         ``, `## 群聊记录`, ``,
@@ -1150,11 +1347,22 @@ export const Actions = {
         dispatchMode: z.enum(DISPATCH_MODES).default("secretary"),
         maxRounds: z.number().int().min(1).max(18).default(6),
         discussionRounds: z.number().int().min(1).max(3).default(1),
+        parallelLimit: z.number().int().min(1).max(8).default(3),
+        memories: z.array(z.object({
+          memberId: z.string().max(40).default("shared"), content: z.string().max(500),
+          pinned: z.boolean().default(false), source: z.string().max(40).default("import"),
+        })).max(200).default([]),
+        customTemplates: z.array(z.object({
+          name: z.string().max(60), description: z.string().max(200).default(""), cardsJson: z.string().max(20000),
+        })).max(50).default([]),
         memberConfigs: z.array(z.object({
           memberId: z.string(), role: z.string().max(40), goal: z.string().max(120),
           skills: z.string().max(160), style: z.string().max(120).default(""),
         })).max(20).default([]),
         messages: z.array(z.object({
+          id: z.number().int().optional(),
+          dependsOnId: z.number().int().nullable().default(null),
+          retryCount: z.number().int().min(0).max(999).default(0),
           senderId: z.string().max(40), kind: z.enum(["user", "agent", "system", "task"]),
           text: z.string().max(4000),
           taskTitle: z.string().max(200).nullable().default(null),
@@ -1172,23 +1380,207 @@ export const Actions = {
       await db.delete(schema.messages);
       await db.delete(schema.traces);
       await db.delete(schema.memberConfigs);
+      await db.delete(schema.memories);
+      await db.delete(schema.customTemplates);
+      const idMap = new Map<number, number>();
       for (const m of data.data.messages) {
         const when = m.createdAt ? new Date(m.createdAt) : new Date();
-        await db.insert(schema.messages).values({
+        const [row]: { id: number }[] = await db.insert(schema.messages).values({
           senderId: m.senderId, kind: m.kind, text: m.text, taskTitle: m.taskTitle,
           taskAssignee: m.taskAssignee, taskStatus: m.taskStatus,
           taskExpectedOutput: m.taskExpectedOutput, taskPriority: m.taskPriority,
-          taskStage: m.taskStage, createdAt: Number.isNaN(when.getTime()) ? new Date() : when,
-        });
+          taskStage: m.taskStage, retryCount: m.retryCount,
+          createdAt: Number.isNaN(when.getTime()) ? new Date() : when,
+        }).returning({ id: schema.messages.id });
+        if (m.id && row) idMap.set(m.id, row.id);
+      }
+      for (const m of data.data.messages) {
+        if (m.id && m.dependsOnId && idMap.has(m.id) && idMap.has(m.dependsOnId)) {
+          await db.update(schema.messages).set({ dependsOnId: idMap.get(m.dependsOnId) })
+            .where(eq(schema.messages.id, idMap.get(m.id) ?? -1));
+        }
+      }
+      for (const mem of data.data.memories) {
+        await db.insert(schema.memories).values({ memberId: mem.memberId, content: mem.content, pinned: mem.pinned, source: mem.source });
+      }
+      for (const t of data.data.customTemplates) {
+        await db.insert(schema.customTemplates).values({ name: t.name, description: t.description, cardsJson: t.cardsJson });
       }
       for (const c of data.data.memberConfigs) {
         if (!AGENTS.some((a) => a.id === c.memberId)) continue;
         await db.insert(schema.memberConfigs).values({ ...c, updatedAt: new Date() });
       }
-      await db.insert(schema.settings).values({ id: 1, goal: data.data.goal, seeded: true, dispatchMode: data.data.dispatchMode, maxRounds: data.data.maxRounds, discussionRounds: data.data.discussionRounds })
-        .onConflictDoUpdate({ target: schema.settings.id, set: { goal: data.data.goal, seeded: true, dispatchMode: data.data.dispatchMode, maxRounds: data.data.maxRounds, discussionRounds: data.data.discussionRounds } });
+      await db.insert(schema.settings).values({ id: 1, goal: data.data.goal, seeded: true, dispatchMode: data.data.dispatchMode, maxRounds: data.data.maxRounds, discussionRounds: data.data.discussionRounds, parallelLimit: data.data.parallelLimit })
+        .onConflictDoUpdate({ target: schema.settings.id, set: { goal: data.data.goal, seeded: true, dispatchMode: data.data.dispatchMode, maxRounds: data.data.maxRounds, discussionRounds: data.data.discussionRounds, parallelLimit: data.data.parallelLimit } });
       await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `已导入 ${data.data.messages.length} 条记录，目标和成员配置已恢复，登录状态保留。` });
       await addTrace(ctx, "import", "muse", `导入群聊数据`, `${data.data.messages.length} 条消息 · ${data.data.memberConfigs.length} 份成员配置`);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  addMemory: defineAction({
+    description: "沉淀一条团队共享或某成员的记忆，之后所有成员回复都会遵守这条上下文。",
+    request: z.object({
+      memberId: z.string().min(1).default("shared"),
+      content: z.string().trim().min(1).max(300),
+      pinned: z.boolean().default(false),
+    }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      if (args.memberId !== "shared" && !AGENTS.some((a) => a.id === args.memberId)) throw new Error("记忆归属成员不存在");
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.insert(schema.memories).values({
+        memberId: args.memberId, content: args.content, pinned: args.pinned, source: "manual",
+      }).returning({ id: schema.memories.id });
+      const who = args.memberId === "shared" ? "团队共享" : (MEMBERS.find((m) => m.id === args.memberId)?.name ?? args.memberId);
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `已沉淀${who}记忆${args.pinned ? "（置顶）" : ""}：${args.content}` });
+      await addTrace(ctx, "memory", args.memberId === "shared" ? "muse" : args.memberId, `沉淀记忆：${args.content.slice(0, 60)}`, who, row?.id ?? null);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  updateMemory: defineAction({
+    description: "置顶/取消置顶或删除一条团队记忆。",
+    request: z.object({
+      id: z.number().int().positive(),
+      pinned: z.boolean().optional(),
+      remove: z.boolean().default(false),
+    }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [mem] = await db.select().from(schema.memories).where(eq(schema.memories.id, args.id));
+      if (!mem) throw new Error("这条记忆不存在");
+      if (args.remove) {
+        await db.delete(schema.memories).where(eq(schema.memories.id, args.id));
+        await addTrace(ctx, "memory", "muse", `删除记忆：${mem.content.slice(0, 60)}`, "");
+      } else if (args.pinned !== undefined) {
+        await db.update(schema.memories).set({ pinned: args.pinned }).where(eq(schema.memories.id, args.id));
+        await addTrace(ctx, "memory", "muse", `${args.pinned ? "置顶" : "取消置顶"}记忆：${mem.content.slice(0, 60)}`, "");
+      }
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  distillMemory: defineAction({
+    description: "让秘书从最近群聊里自动提炼关键事实沉淀为团队记忆，避免上下文丢失。",
+    request: z.object({}),
+    response: stateResponse,
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      const recent = await db.select().from(schema.messages).orderBy(desc(schema.messages.id)).limit(30);
+      const existing = await db.select().from(schema.memories).orderBy(desc(schema.memories.id)).limit(24);
+      const nameOf = (id: string) => MEMBERS.find((m) => m.id === id)?.name ?? "系统";
+      const facts = recent.reverse().map((r) => `${nameOf(r.senderId)}：${r.kind === "task" ? `任务卡【${r.taskTitle}】派给 ${r.taskAssignee}（${r.taskStage ?? ""}）` : r.text.slice(0, 120)}`).join("\n");
+      let items: string[] = [];
+      try {
+        const result = await ctx.inference.complete(
+          `你是团队秘书。从下面群聊里提炼最多 4 条值得长期记住的事实（群主偏好、已定决策、项目约束、验收标准），每条一句话、具体可执行，不要重复已有记忆，不要编造。当前目标：${setting?.goal || "还没定"}。已有记忆：${existing.map((m) => m.content).join("；") || "无"}。\n\n群聊：\n${facts}`,
+          { schema: z.object({ items: z.array(z.string()) }), timeout_secs: 45 },
+        );
+        items = result.items.map((t) => t.trim()).filter(Boolean).slice(0, 4);
+      } catch { items = []; }
+      const known = new Set(existing.map((m) => m.content));
+      items = items.filter((t) => !known.has(t));
+      if (!items.length && setting?.goal && !known.has(`当前目标：${setting.goal}`)) {
+        items = [`当前目标：${setting.goal}`];
+      }
+      for (const content of items) {
+        await db.insert(schema.memories).values({ memberId: "shared", content: content.slice(0, 300), pinned: false, source: "distilled" });
+      }
+      await db.insert(schema.messages).values({
+        senderId: "muse", kind: "agent",
+        text: items.length
+          ? `我从最近群聊里沉淀了 ${items.length} 条团队记忆，之后全员回复都会遵守：${items.map((t, i) => `${i + 1}. ${t}`).join(" ")}`
+          : "最近群聊里没有新的关键事实可沉淀，已有记忆继续生效。",
+      });
+      await addTrace(ctx, "memory", "muse", `自动沉淀记忆 ${items.length} 条`, items.join("；").slice(0, 240));
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  advanceReady: defineAction({
+    description: "并行开工：把所有依赖已满足、待执行的任务卡一次推进到执行中（受并行上限约束），秘书汇总回贴。",
+    request: z.object({}),
+    response: stateResponse,
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const [setting] = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+      const limit = Math.min(Math.max(setting?.parallelLimit ?? 3, 1), 8);
+      const tasks = await db.select().from(schema.messages)
+        .where(sql`${schema.messages.kind} = 'task' and ${schema.messages.taskStatus} = '进行中'`)
+        .orderBy(schema.messages.id);
+      const doneIds = new Set((await db.select({ id: schema.messages.id }).from(schema.messages)
+        .where(sql`${schema.messages.kind} = 'task' and ${schema.messages.taskStatus} = '已完成'`)).map((r) => r.id));
+      const ready = tasks.filter((t) => (t.taskStage ?? "执行中") === "待执行" && (!t.dependsOnId || doneIds.has(t.dependsOnId)));
+      const blocked = tasks.filter((t) => (t.taskStage ?? "执行中") === "待执行" && t.dependsOnId && !doneIds.has(t.dependsOnId));
+      const starting = ready.slice(0, limit);
+      for (const t of starting) {
+        await db.update(schema.messages).set({ taskStage: "执行中" }).where(eq(schema.messages.id, t.id));
+        await addTrace(ctx, "parallel", AGENTS.find((a) => a.name === t.taskAssignee)?.id ?? "muse",
+          `并行开工：${t.taskTitle}`, `${t.taskAssignee} · 待执行 → 执行中`, t.id);
+      }
+      await db.insert(schema.messages).values({
+        senderId: "system", kind: "system",
+        text: starting.length
+          ? `并行开工 ${starting.length} 张（上限 ${limit}）：${starting.map((t) => `【${t.taskTitle}】${t.taskAssignee}`).join("、")}。${ready.length > starting.length ? `还有 ${ready.length - starting.length} 张可开工但超并行上限，排队等下一批。` : ""}${blocked.length ? `${blocked.length} 张被前置依赖阻塞。` : ""}`
+          : `现在没有可并行开工的卡：${blocked.length ? `${blocked.length} 张被前置依赖阻塞，先完成前置卡。` : "待执行的卡都已在执行中或已完成。"}`,
+      });
+      await addTrace(ctx, "parallel", "muse", `并行开工 ${starting.length} 张`, `可开工 ${ready.length} · 阻塞 ${blocked.length} · 上限 ${limit}`);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  saveCustomTemplate: defineAction({
+    description: "把当前最近的任务卡保存为自定义模板，之后可一键按同样分工拆卡。",
+    request: z.object({ name: z.string().trim().min(1).max(40) }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const tasks = await db.select().from(schema.messages)
+        .where(sql`${schema.messages.kind} = 'task'`)
+        .orderBy(desc(schema.messages.id)).limit(8);
+      if (!tasks.length) throw new Error("还没有任务卡，先派几张卡再存模板");
+      const cards = tasks.reverse().map((t) => {
+        const title = t.taskTitle ?? "任务";
+        const stepMatch = title.match(/^【(.+?)】/);
+        return {
+          step: stepMatch?.[1] ?? title.slice(0, 12),
+          assigneeId: AGENTS.find((a) => a.name === t.taskAssignee)?.id ?? "codex",
+          detail: t.text || title,
+          expectedOutput: t.taskExpectedOutput ?? "",
+          priority: t.taskPriority,
+        };
+      });
+      const descText = cards.map((c) => c.step).join("→");
+      await db.insert(schema.customTemplates).values({ name: args.name, description: descText, cardsJson: JSON.stringify(cards) });
+      await db.insert(schema.messages).values({ senderId: "system", kind: "system", text: `已保存自定义模板「${args.name}」：${descText}（${cards.length} 张卡），在模板库里可一键套用。` });
+      await addTrace(ctx, "template", "muse", `保存自定义模板「${args.name}」`, descText);
+      ctx.invalidateQueries();
+      return loadState(ctx);
+    },
+  }),
+
+  deleteCustomTemplate: defineAction({
+    description: "删除一个自定义任务模板。",
+    request: z.object({ id: z.number().int().positive() }),
+    response: stateResponse,
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.select().from(schema.customTemplates).where(eq(schema.customTemplates.id, args.id));
+      if (!row) throw new Error("这个模板不存在");
+      await db.delete(schema.customTemplates).where(eq(schema.customTemplates.id, args.id));
+      await addTrace(ctx, "template", "muse", `删除自定义模板「${row.name}」`, row.description);
       ctx.invalidateQueries();
       return loadState(ctx);
     },

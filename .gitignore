@@ -5,3 +5,8 @@ dist/
 *.db-wal
 .env
 *.tsbuildinfo
+audits/
+.harness/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/

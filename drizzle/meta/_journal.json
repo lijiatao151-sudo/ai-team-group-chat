@@ -43,6 +43,13 @@
       "when": 1798101944336,
       "tag": "0006_workbench_traces_member_configs_termination",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798103346500,
+      "tag": "0007_dependencies_memory_custom_templates",
+      "breakpoints": true
     }
   ]
 }
