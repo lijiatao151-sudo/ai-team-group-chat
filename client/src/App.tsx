@@ -294,7 +294,7 @@ export function App() {
   const goal = latest?.goal ?? "";
   const dispatchMode: DispatchMode = latest?.dispatchMode ?? "secretary";
   const connections = latest?.connections ?? [];
-  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [], completionRate: 0, avgTaskAgeHours: 0, openAvgAgeHours: 0, blockedTasks: 0, readyTasks: 0, retryTotal: 0, memoryCount: 0 };
+  const stats = latest?.stats ?? { messages: 0, tasks: 0, openTasks: 0, doneTasks: 0, byStage: [], byAssignee: [], completionRate: 0, avgTaskAgeHours: 0, openAvgAgeHours: 0, blockedTasks: 0, readyTasks: 0, retryTotal: 0, memoryCount: 0, usage: { totalMessages: 0, totalChars: 0, totalTasks: 0, todayMessages: 0, todayChars: 0, todayTasks: 0, agentMessages: 0, agentChars: 0, members: [] } };
   const memories = latest?.memories ?? [];
   const customTemplates = latest?.customTemplates ?? [];
   const memberConfigs = latest?.memberConfigs ?? [];
@@ -2131,7 +2131,7 @@ export function App() {
                     运行轨迹（{traces.length} 条）
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setSheet(null); setView("overview"); }}>
-                    数据概览（完成率 {stats.completionRate}%）
+                    数据概览 · 用量面板（完成率 {stats.completionRate}%）
                   </button>
                   <button type="button" className="py-3.5 text-left text-[16px]" onClick={() => { setTemplateTopic(goal); setSheet("templates"); }}>
                     任务模板库（一键拆卡 · 我的模板 {customTemplates.length}）
@@ -2492,6 +2492,63 @@ function WorkbenchPanel(props: {
               任务平均已存在 {stats.avgTaskAgeHours < 1 ? "不到 1" : stats.avgTaskAgeHours} 小时，进行中的平均停留 {stats.openAvgAgeHours < 1 ? "不到 1" : stats.openAvgAgeHours} 小时。
               {stats.openTasks > 0 && stats.openAvgAgeHours >= 24 ? "有卡停留超过一天，建议送审、交接或让秘书汇总催办。" : ""}
             </p>
+          </div>
+
+          <h3 className="mt-5 font-semibold">用量面板 <span className="text-[12.5px] font-normal text-[var(--faint)]">按字数排序 · 占比不含系统通知</span></h3>
+          <div className="mt-2.5 grid grid-cols-2 gap-2" aria-label="团队用量总览">
+            <div className="rounded-3xl bg-[var(--surface)] p-3.5 shadow-sm ring-1 ring-[var(--border)]">
+              <p className="text-[20px] leading-none font-bold">{stats.usage.totalMessages.toLocaleString()}</p>
+              <p className="mt-1.5 text-[12px] text-[var(--faint)]">团队总消息 · 共 {stats.usage.totalChars.toLocaleString()} 字</p>
+            </div>
+            <div className="rounded-3xl bg-[var(--surface)] p-3.5 shadow-sm ring-1 ring-[var(--border)]">
+              <p className="text-[20px] leading-none font-bold">{stats.usage.totalTasks.toLocaleString()}</p>
+              <p className="mt-1.5 text-[12px] text-[var(--faint)]">团队总任务 · 进行 {stats.openTasks} / 完成 {stats.doneTasks}</p>
+            </div>
+            <div className="grad-bg rounded-3xl p-3.5 text-white shadow-sm">
+              <p className="text-[20px] leading-none font-bold">今日 {stats.usage.todayMessages.toLocaleString()} 条</p>
+              <p className="mt-1.5 text-[12px] opacity-90">今日 {stats.usage.todayChars.toLocaleString()} 字 · 新任务 {stats.usage.todayTasks} 张</p>
+            </div>
+            <div className="rounded-3xl bg-[var(--surface)] p-3.5 shadow-sm ring-1 ring-[var(--border)]">
+              <p className="text-[20px] leading-none font-bold">{stats.usage.agentMessages.toLocaleString()}</p>
+              <p className="mt-1.5 text-[12px] text-[var(--faint)]">成员回复 · 共 {stats.usage.agentChars.toLocaleString()} 字</p>
+            </div>
+          </div>
+          <ul className="mt-2.5 flex flex-col gap-1 rounded-3xl bg-[var(--surface)] p-2 shadow-sm ring-1 ring-[var(--border)]" aria-label="每位成员用量">
+            {stats.usage.members.map((row) => {
+              const member = MEMBERS.find((m) => m.id === row.memberId);
+              const maxChars = Math.max(1, ...stats.usage.members.map((r) => r.chars));
+              return (
+                <li key={row.memberId}>
+                  <button type="button" aria-label={`查看 ${row.name} 的成员卡片，用量占比 ${row.sharePct}%`} onClick={() => props.onMember(row.memberId)}
+                    className="w-full rounded-2xl px-2.5 py-2.5 text-left">
+                    <span className="flex items-center gap-2.5">
+                      <Avatar id={row.memberId} size={32} presence={props.presenceOf(row.memberId)} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-semibold">{row.name} <span className="text-[11.5px] font-normal text-[var(--faint)]">{member ? props.roleOf(member.id) : ""}</span></span>
+                        <span className="mt-1 flex items-center gap-2">
+                          <Bar value={row.chars} max={maxChars} tone={row.memberId === "gao" ? "var(--faint)" : "var(--accent)"} />
+                          <span className="shrink-0 text-[12px] font-semibold text-[var(--accent)]">{row.sharePct}%</span>
+                        </span>
+                      </span>
+                    </span>
+                    <span className="mt-1.5 block pl-[42px] text-[12.5px] leading-relaxed break-words text-[var(--dim)]">
+                      消息 {row.messages} 条 · {row.chars.toLocaleString()} 字 · 任务 {row.tasksTotal} 张（进行 {row.tasksOpen} / 完成 {row.tasksDone}{row.retries > 0 ? ` / 返工 ${row.retries}` : ""}）
+                      <span className="text-[var(--faint)]"> · 今日 {row.todayMessages} 条 {row.todayChars.toLocaleString()} 字{row.todayTasks > 0 ? ` · 新任务 ${row.todayTasks}` : ""}{row.lastActiveAt ? ` · 最近 ${dayLabel(row.lastActiveAt)} ${fmtTime(row.lastActiveAt)}` : " · 还没发言"}</span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="mt-3 flex gap-3 rounded-3xl bg-[var(--surface-2)] p-4 ring-1 ring-[var(--border)]">
+            <Avatar id="muse" size={36} presence="online" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold">秘书用量说明</p>
+              <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+                上面是这个群里真实的消息、字数和任务统计。除 Muse 秘书pp 外，成员是在页面内扮演回复，并没有直连各自的账号，所以这里没有他们各自的额度。
+                真正消耗的是你的 Muse 订阅额度；这个页面读不到 Muse 账号的免费周额度、已用百分比和重置时间，想看就在 Muse 里问「用量」，别信页面里编的数字。
+              </p>
+            </div>
           </div>
 
           <h3 className="mt-5 font-semibold">各阶段任务</h3>

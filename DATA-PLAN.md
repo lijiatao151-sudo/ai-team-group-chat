@@ -53,3 +53,9 @@ approval reject/rollback with retry counts (human-in-the-loop), expanded +
 user-saved custom templates, export/import v2 (memories, custom templates,
 dependency id remapping). All derive from the artifact's own tables; no new
 external source. Members still reply in role, not direct account connections.
+
+Usage panel round (2026-12-24): per-member message/char/task counts, share
+bars, team totals and today (Asia/Shanghai) usage all derive live from the
+artifact's own messages/tasks tables. The panel explicitly does not read or
+fabricate Muse subscription quota (free weekly allowance / reset time);
+members other than Muse 秘书pp reply in role, not via direct accounts.

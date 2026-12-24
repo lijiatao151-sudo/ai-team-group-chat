@@ -193,6 +193,17 @@ const stateResponse = z.object({
     readyTasks: z.number(),
     retryTotal: z.number(),
     memoryCount: z.number(),
+    usage: z.object({
+      totalMessages: z.number(), totalChars: z.number(), totalTasks: z.number(),
+      todayMessages: z.number(), todayChars: z.number(), todayTasks: z.number(),
+      agentMessages: z.number(), agentChars: z.number(),
+      members: z.array(z.object({
+        memberId: z.string(), name: z.string(), messages: z.number(), chars: z.number(),
+        sharePct: z.number(), tasksTotal: z.number(), tasksOpen: z.number(), tasksDone: z.number(),
+        retries: z.number(), todayMessages: z.number(), todayChars: z.number(), todayTasks: z.number(),
+        lastActiveAt: z.string().nullable(),
+      })),
+    }),
   }),
 });
 
@@ -354,6 +365,44 @@ async function loadState(
   const customRows = await db.select().from(schema.customTemplates).orderBy(desc(schema.customTemplates.id)).limit(30);
   const configRows = await db.select().from(schema.memberConfigs);
   const traceRows = await db.select().from(schema.traces).orderBy(desc(schema.traces.id)).limit(120);
+  // Usage panel: real counts from messages/tasks only. "Today" is the
+  // Asia/Shanghai calendar day; member replies are role-played in-page, so
+  // this never claims to read the Muse account's subscription quota.
+  const shParts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const part = (t: string) => Number(shParts.find((x) => x.type === t)?.value ?? 0);
+  const todayStartMs = Date.UTC(part("year"), part("month") - 1, part("day")) - 8 * 3_600_000;
+  const senderRows = await db.select({
+    senderId: schema.messages.senderId,
+    messages: sql<number>`count(*)`,
+    chars: sql<number>`coalesce(sum(length(${schema.messages.text})), 0)`,
+    todayMessages: sql<number>`coalesce(sum(case when ${schema.messages.createdAt} >= ${todayStartMs} then 1 else 0 end), 0)`,
+    todayChars: sql<number>`coalesce(sum(case when ${schema.messages.createdAt} >= ${todayStartMs} then length(${schema.messages.text}) else 0 end), 0)`,
+    lastAt: sql<number | null>`max(${schema.messages.createdAt})`,
+  }).from(schema.messages).groupBy(schema.messages.senderId);
+  const usageTaskRows = await db.select({
+    name: schema.messages.taskAssignee,
+    total: sql<number>`count(*)`,
+    open: sql<number>`coalesce(sum(case when ${schema.messages.taskStatus} = '进行中' then 1 else 0 end), 0)`,
+    done: sql<number>`coalesce(sum(case when ${schema.messages.taskStatus} = '已完成' then 1 else 0 end), 0)`,
+    retries: sql<number>`coalesce(sum(${schema.messages.retryCount}), 0)`,
+    today: sql<number>`coalesce(sum(case when ${schema.messages.createdAt} >= ${todayStartMs} then 1 else 0 end), 0)`,
+  }).from(schema.messages).where(sql`${schema.messages.kind} = 'task'`).groupBy(schema.messages.taskAssignee);
+  const totalCharsAll = senderRows.reduce((n, r) => n + (r.chars ?? 0), 0);
+  // Share denominator excludes system notices so member shares sum to ~100%.
+  const memberCharsAll = senderRows.filter((r) => MEMBERS.some((m) => m.id === r.senderId)).reduce((n, r) => n + (r.chars ?? 0), 0);
+  const usageMembers = MEMBERS.map((m) => {
+    const sr = senderRows.find((r) => r.senderId === m.id);
+    const tr = usageTaskRows.find((r) => r.name === m.name);
+    const chars = sr?.chars ?? 0;
+    return {
+      memberId: m.id, name: m.name, messages: sr?.messages ?? 0, chars,
+      sharePct: memberCharsAll > 0 ? Math.round((chars / memberCharsAll) * 1000) / 10 : 0,
+      tasksTotal: tr?.total ?? 0, tasksOpen: tr?.open ?? 0, tasksDone: tr?.done ?? 0,
+      retries: tr?.retries ?? 0, todayMessages: sr?.todayMessages ?? 0,
+      todayChars: sr?.todayChars ?? 0, todayTasks: tr?.today ?? 0,
+      lastActiveAt: sr?.lastAt ? new Date(sr.lastAt).toISOString() : null,
+    };
+  }).sort((a, b) => b.chars - a.chars);
   const taskDates = await db.select({ createdAt: schema.messages.createdAt, taskStatus: schema.messages.taskStatus })
     .from(schema.messages).where(sql`${schema.messages.kind} = 'task'`);
   const nowMs = Date.now();
@@ -400,6 +449,17 @@ async function loadState(
       readyTasks,
       retryTotal: allTasks.reduce((sum, t) => sum + (t.retryCount ?? 0), 0),
       memoryCount: memoryRows.length,
+      usage: {
+        totalMessages: statsRow?.messages ?? 0,
+        totalChars: totalCharsAll,
+        totalTasks: statsRow?.tasks ?? 0,
+        todayMessages: senderRows.reduce((n, r) => n + (r.todayMessages ?? 0), 0),
+        todayChars: senderRows.reduce((n, r) => n + (r.todayChars ?? 0), 0),
+        todayTasks: usageTaskRows.reduce((n, r) => n + (r.today ?? 0), 0),
+        agentMessages: usageMembers.filter((m) => m.memberId !== "gao").reduce((n, m) => n + m.messages, 0),
+        agentChars: usageMembers.filter((m) => m.memberId !== "gao").reduce((n, m) => n + m.chars, 0),
+        members: usageMembers,
+      },
     },
   };
 }

@@ -10,3 +10,4 @@ audits/
 .space-build/
 .space-build-cloudflare/
 .space-build-cvm/
+*.tsbuildinfo.*
