@@ -1,0 +1,84 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #f5f5f7;
+  --surface: #ffffff;
+  --surface-2: #efeff2;
+  --surface-3: #e9e9ee;
+  --text: #17171a;
+  --dim: #5b5c63;
+  --faint: #8a8a91;
+  --border: rgba(0, 0, 0, 0.07);
+  --accent: #1e5eff;
+  --on-accent: #ffffff;
+  --accent-soft: #e8efff;
+  --user-bubble: #bcd8ff;
+  --success: #128a43;
+  --success-soft: #e4f6ea;
+  --warn: #a96a00;
+  --warn-soft: #fff2da;
+  --danger: #d92d20;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #101013;
+    --surface: #1c1c21;
+    --surface-2: #26262d;
+    --surface-3: #2e2e37;
+    --text: #f4f4f6;
+    --dim: #b7b7bf;
+    --faint: #8e8e98;
+    --border: rgba(255, 255, 255, 0.09);
+    --accent: #4d84ff;
+    --on-accent: #ffffff;
+    --accent-soft: #1d2c52;
+    --user-bubble: #274b8f;
+    --success: #4ade80;
+    --success-soft: #14301f;
+    --warn: #fbbf24;
+    --warn-soft: #3a2c10;
+    --danger: #ff6b5e;
+  }
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text);
+  }
+}

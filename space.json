@@ -1,0 +1,8 @@
+{
+  "description": "AI team group chat with multiple AI agents, task cards and dispatch",
+  "entry": "client/dist/index.html",
+  "name": "AI TEAM 团队群聊",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ai-team-tuan-dui-qun-liao"
+}
